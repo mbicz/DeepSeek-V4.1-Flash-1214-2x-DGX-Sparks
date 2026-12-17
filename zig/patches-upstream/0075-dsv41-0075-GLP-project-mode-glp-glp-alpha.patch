@@ -1,0 +1,1816 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Michal Bicz <m@bicz.net>
+Date: Wed, 16 Dec 2026 00:00:00 -0800
+Subject: [PATCH] dsv41: 0075 GLP project mode (--glp / --glp-alpha)
+
+Weightless GLP steering for DeepSeek-V4.1 on the CUDA engine: a spec-3
+"project" control vector (one unit direction per layer, layers 1..N) is
+applied at the hc fold site (hc_fold_pre_engram) that consumes layer L-1's
+FFN write, and at layer L's attention writer:
+
+    h <- h - alpha * (h . d_L) d_L
+
+- serve: --glp FILE --glp-alpha A (A > 0). The vector is validated
+  (finite, unit-norm per layer, layer ids in range, hook point must be
+  hc_fold_pre_engram) and refused by name otherwise; additive vectors,
+  disaggregated CUDA stages and the Metal engine are refused.
+- The directions and alpha are uploaded once into persistent buffer roles
+  (s.glp.dirs, s.glp.alpha; ~0.7 MB for 43 x 4096 f32) after the buffer plan
+  binds; every rank uploads the same rows.
+- Decode, prompt segments, wide/MoE blocks and DSpark drafts emit
+  tf_dsv41_glp_v1 at both sites; with no vector (steer = null) not one
+  call is emitted (emitter tests), so the unsteered engine is byte-identical
+  in behaviour.
+- Steered sessions/snapshots carry the vector's file and tensor sha256 in
+  their identity, so a steered cache is never restored unsteered.
+- TF_DSV41_PF_OVERLAP is refused with --glp (UnsupportedGlpOverlap): the
+  overlap sends attention partials before the whole-buffer projection.
+
+Applies after 0001-0074 (and after 0001-0073 alone).
+---
+diff --git a/zig/kernels/cuda/deepseek_v41/pointwise.cu b/zig/kernels/cuda/deepseek_v41/pointwise.cu
+index e70208e3..7b2280fd 100644
+--- a/zig/kernels/cuda/deepseek_v41/pointwise.cu
++++ b/zig/kernels/cuda/deepseek_v41/pointwise.cu
+@@ -39,3 +39,65 @@ __global__ void __launch_bounds__(256) add_bf16_kernel(const float* __restrict__
+ }
+ 
+ }  // namespace dsv41_pointwise
++
++// GLP spec-3: h <- h - alpha * (h . d) d at the fold site, applied to the mean over the four
++// hyper-connection copies (fold) or to one row-major bf16 buffer (the attention writer). fp32 math,
++// bf16 store, one block a row. --fmad=false: the dot product is the same bits every run.
++
++extern "C" __global__ void __launch_bounds__(256) tf_glp_fold(__nv_bfloat16* __restrict__ x, const float* __restrict__ dirs,
++                                                             const float* __restrict__ alpha,
++                                                             __nv_bfloat16* __restrict__ tap, long long tap_stride,
++                                                             int layer, int rows, int hidden) {
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const float* d = dirs + (long long)layer * hidden;
++    __nv_bfloat16* row = x + (long long)r * 4 * (long long)hidden;
++    __shared__ float red[256];
++    float s = 0.0f;
++    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
++        float m = __bfloat162float(row[c]);
++        m += __bfloat162float(row[(long long)hidden + c]);
++        m += __bfloat162float(row[2 * (long long)hidden + c]);
++        m += __bfloat162float(row[3 * (long long)hidden + c]);
++        s += (m * 0.25f) * d[c];
++    }
++    red[threadIdx.x] = s;
++    __syncthreads();
++    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
++        if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
++        __syncthreads();
++    }
++    const float scale = alpha[0] * red[0];
++    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
++        const float delta = scale * d[c];
++        float q[4];
++        for (int k = 0; k < 4; ++k) {
++            __nv_bfloat16* p = row + (long long)k * hidden + c;
++            const __nv_bfloat16 v = __float2bfloat16_rn(__bfloat162float(*p) - delta);
++            *p = v;
++            q[k] = __bfloat162float(v);
++        }
++        // DSpark's tap: the mean of the projected copies (as the engine's own st=0 post does for the unsteered fold).
++        if (tap != nullptr) tap[(long long)r * tap_stride + c] = __float2bfloat16_rn(((q[0] + q[1]) + q[2] + q[3]) * 0.25f);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_glp_rows(__nv_bfloat16* __restrict__ x, const float* __restrict__ dirs,
++                                                             const float* __restrict__ alpha, int layer, int rows, int hidden) {
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const float* d = dirs + (long long)layer * hidden;
++    __nv_bfloat16* row = x + (long long)r * hidden;
++    __shared__ float red[256];
++    float s = 0.0f;
++    for (int c = threadIdx.x; c < hidden; c += blockDim.x) s += __bfloat162float(row[c]) * d[c];
++    red[threadIdx.x] = s;
++    __syncthreads();
++    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
++        if (threadIdx.x < stride) red[threadIdx.x] += red[threadIdx.x + stride];
++        __syncthreads();
++    }
++    const float scale = alpha[0] * red[0];
++    for (int c = threadIdx.x; c < hidden; c += blockDim.x)
++        row[c] = __float2bfloat16_rn(__bfloat162float(row[c]) - scale * d[c]);
++}
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index fab01726..ebc83b06 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -367,4 +367,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_0", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_0", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_1", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_1", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_2", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_2", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    // GLP spec-3 (ours): one block a row, a 256-float reduction in static shared memory (1 KiB), no dynamic.
++    .{ .launch = .{ .name = "dsv41_pointwise tf_glp_fold", .image = "dsv41_pointwise", .symbol = "tf_glp_fold", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = @splat(.{ .regs = 0, .static = 1024 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_pointwise tf_glp_rows", .image = "dsv41_pointwise", .symbol = "tf_glp_rows", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = @splat(.{ .regs = 0, .static = 1024 }), .geometry_pending = false },
+ };
+diff --git a/zig/src/core/glp.zig b/zig/src/core/glp.zig
+index b1a88864..bc6ae180 100644
+--- a/zig/src/core/glp.zig
++++ b/zig/src/core/glp.zig
+@@ -21,8 +21,19 @@ pub const Why = struct {
+ 
+ pub const Error = error{BadGlpVector} || std.mem.Allocator.Error;
+ 
+-/// The mode word a file may carry and this reader applies: h += alpha*d, llama.cpp's control vector, a bias.
++/// What a file's mode says the strength does: a bias added to the stream, or a projection that removes it.
++pub const Mode = enum { add, project };
++
++/// The mode words a file may carry: `add` is llama.cpp's control vector, `project` is the GLP spec's projection.
+ const add_mode = "add";
++const project_mode = "project";
++
++/// The spec versions this reader implements: 1 is the residual-stream bias, 3 is the fold-site projection.
++const add_spec: u32 = 1;
++const project_spec: u32 = 3;
++
++/// How far a project-mode direction's norm may sit from one; a file is refused past this.
++const unit_tolerance: f64 = 1e-3;
+ 
+ /// One layer's direction: its zero-based layer id and the vector itself.
+ pub const Layer = struct {
+@@ -50,6 +61,8 @@ pub const Publication = struct {
+ 
+ /// A vector read whole and accepted.
+ pub const Vector = struct {
++    /// What the strength does: a bias added at the residual stream, or a projection at the fold site.
++    mode: Mode = .add,
+     alpha: f32,
+     hook_point: []const u8,
+     derived_at: []const u8,
+@@ -76,9 +89,12 @@ pub const Glp = struct {
+     alpha: f32,
+ };
+ 
+-/// The residual site this reader applies at, the one llama.cpp's control vectors name.
++/// The residual site this reader applies an add vector at, the one llama.cpp's control vectors name.
+ pub const residual_site = "residual_stream_post_layer";
+ 
++/// The fold site this reader applies a project vector at: post-fold, pre-Engram, mean over the stream copies.
++pub const project_site = "hc_fold_pre_engram";
++
+ fn refuse(why: *Why, comptime fmt: []const u8, args: anytype) Error {
+     why.set(fmt, args);
+     return error.BadGlpVector;
+@@ -121,21 +137,38 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!Vector {
+         if (interpretation) glp_keys += 1;
+     }
+ 
+-    // Only an add vector is applied: a mode the file names, in either key, has to be the word add.
++    // The mode word: add is a bias at the residual stream, project is the spec-3 projection at the fold site.
++    var mode: Mode = .add;
++    var mode_named = false;
+     for ([_][]const u8{ "glp.mode", "dspark.mode" }) |key| {
+-        if (file.find(key) == null) continue;
+-        const mode = file.str(key) orelse return refuse(why, "the file's {s} is not text; this reader applies add vectors only", .{key});
+-        if (std.mem.eql(u8, mode, "project")) return refuse(why, "the file's mode is project; this reader applies add vectors only", .{});
+-        if (!std.mem.eql(u8, mode, add_mode)) return refuse(why, "the file's mode is not one this reader applies; it applies add vectors only", .{});
++        const text = (try strictText(file, key, why)) orelse continue;
++        const named: Mode = if (std.mem.eql(u8, text, project_mode)) .project else if (std.mem.eql(u8, text, add_mode)) .add else {
++            return refuse(why, "the file's {s} is {s}; this reader applies add and project vectors only", .{ key, text });
++        };
++        if (mode_named and named != mode) return refuse(why, "the file names two modes, {s} and {s}", .{ add_mode, project_mode });
++        mode = named;
++        mode_named = true;
+     }
+ 
+     // Absent is the only pass to the unversioned path: a present value that is not an integer is refused below.
++    var version: ?u32 = null;
+     if (file.find("glp.spec_version") != null) {
+-        const version = file.num("glp.spec_version") orelse return refuse(why, "glp.spec_version is not an unsigned integer", .{});
+-        if (version != 1) return refuse(why, "glp.spec_version {d}; this reader implements version 1", .{version});
++        const raw = file.num("glp.spec_version") orelse return refuse(why, "glp.spec_version is not an unsigned integer", .{});
++        if (raw > std.math.maxInt(u32)) return refuse(why, "glp.spec_version {d}; this reader implements versions {d} and {d}", .{ raw, add_spec, project_spec });
++        version = @intCast(raw);
+     } else if (glp_keys > 0) {
+         return refuse(why, "the file carries glp keys but no glp.spec_version", .{});
+     }
++    if (version) |v| switch (v) {
++        add_spec => if (mode == .project) return refuse(why, "the file's mode is project; a projection needs glp.spec_version {d}", .{project_spec}),
++        project_spec => {
++            if (!mode_named) return refuse(why, "glp.spec_version {d} needs a glp.mode; this reader applies project vectors only at that version", .{project_spec});
++            if (mode != .project) return refuse(why, "glp.spec_version {d} with mode {s}; the fold-site projection needs mode {s}", .{ project_spec, add_mode, project_mode });
++        },
++        else => return refuse(why, "glp.spec_version {d}; this reader implements versions {d} and {d}", .{ v, add_spec, project_spec }),
++    } else if (mode == .project) {
++        return refuse(why, "the file's mode is project; a projection needs glp.spec_version {d}", .{project_spec});
++    }
+     for ([_][]const u8{ "glp.dir_scales", "glp.layer_scales" }) |k| {
+         if (file.find(k) != null) return refuse(why, "the file carries {s}: per-direction and per-layer scales are not implemented", .{k});
+     }
+@@ -146,8 +179,13 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!Vector {
+             break :value 1;
+         };
+         if (rank != 1) return refuse(why, "glp.rank {d}; this reader implements rank 1", .{rank});
+-        const site = try strictText(file, "glp.hook_point", why) orelse return refuse(why, "the file names no glp.hook_point", .{});
+-        if (!std.mem.eql(u8, site, residual_site)) return refuse(why, "the file's hook point is {s}; this reader applies at {s}", .{ site, residual_site });
++        const want = if (mode == .project) project_site else residual_site;
++        const site = try strictText(file, "glp.hook_point", why);
++        if (site) |s| {
++            if (!std.mem.eql(u8, s, want)) return refuse(why, "the file's hook point is {s}; this reader applies at {s}", .{ s, want });
++        } else if (mode == .project) {
++            return refuse(why, "the file names no glp.hook_point; the fold site {s} is required", .{project_site});
++        }
+     }
+ 
+     var layers: std.ArrayList(Layer) = .empty;
+@@ -191,6 +229,17 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!Vector {
+         for (l.dir) |v| if (!std.math.isFinite(v)) return refuse(why, "layer {d}'s direction holds a value that is not finite", .{l.id});
+     }
+ 
++    // A projection divides by the direction's own length, so a project file must carry unit directions;
++    // renormalising here would launder a corrupted file past its content digest.
++    if (mode == .project) {
++        for (layers.items) |l| {
++            var sum: f64 = 0;
++            for (l.dir) |v| sum += @as(f64, v) * @as(f64, v);
++            const norm = @sqrt(sum);
++            if (@abs(norm - 1.0) > unit_tolerance) return refuse(why, "layer {d}'s direction is not a unit vector: its norm is {d:.6}", .{ l.id, norm });
++        }
++    }
++
+     // The digest a file reports as verified is the one its parsed key holds, never a string that merely reads like it.
+     var sha: [32]u8 = undefined;
+     var claims_digest = false;
+@@ -213,7 +262,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!Vector {
+         sha = digest(file, true) orelse std.mem.zeroes([32]u8);
+     }
+ 
+-    const hook = try strictText(file, "glp.hook_point", why) orelse residual_site;
++    const hook = try strictText(file, "glp.hook_point", why) orelse if (mode == .project) project_site else residual_site;
+     const derived = try strictText(file, "glp.derived_at", why) orelse hook;
+     const base_model_key = try strictText(file, "glp.base_model", why);
+     const base_repo_url = try strictText(file, "general.base_model.0.repo_url", why);
+@@ -224,6 +273,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, why: *Why) Error!Vector {
+ 
+     return .{
+         .file_sha256 = file_sha256,
++        .mode = mode,
+         .alpha = if (file.find("glp.alpha_default")) |v| switch (v) {
+             .f32v => |x| x,
+             .f64v => |x| @floatCast(x),
+@@ -332,6 +382,8 @@ pub fn baseLine(v: Vector, buf: []u8) []const u8 {
+ 
+ /// What a producer writes: the vector's fields and one direction per layer.
+ pub const WriteSpec = struct {
++    /// What the strength does: a bias at the residual stream, or a projection at the fold site.
++    mode: Mode = .add,
+     alpha: f32 = 1.0,
+     hook_point: []const u8 = residual_site,
+     derived_at: ?[]const u8 = null,
+@@ -347,7 +399,8 @@ pub const WriteSpec = struct {
+ /// Write a vector file the way the spec names it; the returned bytes are owned by the caller.
+ pub fn write(a: std.mem.Allocator, spec: WriteSpec) Error![]u8 {
+     if (spec.layers.len == 0) return error.BadGlpVector;
+-    if (!std.mem.eql(u8, spec.hook_point, residual_site)) return error.BadGlpVector;
++    const site = if (spec.mode == .project) project_site else residual_site;
++    if (!std.mem.eql(u8, spec.hook_point, site)) return error.BadGlpVector;
+ 
+     var arena = std.heap.ArenaAllocator.init(a);
+     defer arena.deinit();
+@@ -367,6 +420,11 @@ pub fn write(a: std.mem.Allocator, spec: WriteSpec) Error![]u8 {
+         if (i > 0 and l.id == sorted[i - 1].id) return error.BadGlpVector;
+         if (l.id == 0 or l.dir.len == 0 or l.dir.len != width) return error.BadGlpVector;
+         for (l.dir) |v| if (!std.math.isFinite(v)) return error.BadGlpVector;
++        if (spec.mode == .project) {
++            var sum: f64 = 0;
++            for (l.dir) |v| sum += @as(f64, v) * @as(f64, v);
++            if (@abs(@sqrt(sum) - 1.0) > unit_tolerance) return error.BadGlpVector;
++        }
+     }
+ 
+     var payload: std.ArrayList(u8) = .empty;
+@@ -408,8 +466,8 @@ pub fn write(a: std.mem.Allocator, spec: WriteSpec) Error![]u8 {
+         .{ .key = "general.architecture", .value = .{ .string = "controlvector" } },
+         .{ .key = "general.alignment", .value = .{ .u32v = 32 } },
+         .{ .key = "controlvector.layer_count", .value = .{ .u32v = @intCast(sorted.len) } },
+-        .{ .key = "glp.spec_version", .value = .{ .u32v = 1 } },
+-        .{ .key = "glp.mode", .value = .{ .string = add_mode } },
++        .{ .key = "glp.spec_version", .value = .{ .u32v = if (spec.mode == .project) project_spec else add_spec } },
++        .{ .key = "glp.mode", .value = .{ .string = if (spec.mode == .project) project_mode else add_mode } },
+         .{ .key = "glp.rank", .value = .{ .u32v = 1 } },
+         .{ .key = "glp.alpha_default", .value = .{ .f32v = spec.alpha } },
+         .{ .key = "glp.hook_point", .value = .{ .string = spec.hook_point } },
+@@ -466,6 +524,7 @@ fn appendText(written: *std.ArrayList(gguf.Entry), tmp: std.mem.Allocator, key:
+ /// Write a vector read earlier back out, so a file can be rewritten with the same fields.
+ pub fn writeVector(a: std.mem.Allocator, v: Vector) Error![]u8 {
+     return write(a, .{
++        .mode = v.mode,
+         .alpha = v.alpha,
+         .hook_point = v.hook_point,
+         .derived_at = v.derived_at,
+diff --git a/zig/src/core/glp_test.zig b/zig/src/core/glp_test.zig
+index 63f1410e..d2bdcdb7 100644
+--- a/zig/src/core/glp_test.zig
++++ b/zig/src/core/glp_test.zig
+@@ -265,14 +265,93 @@ test "a file with no glp keys is llama.cpp's additive control vector" {
+     try std.testing.expectEqual(@as(usize, 2), v.layers.len);
+ }
+ 
+-test "a mode other than add is refused, project by name" {
+-    for ([_][]const u8{ "scale", "project" }) |mode| {
+-        const bytes = try writeFixture(.{ .mode = mode });
+-        defer std.testing.allocator.free(bytes);
+-        const why = try reason(bytes);
+-        defer std.testing.allocator.free(why);
+-        try std.testing.expect(std.mem.indexOf(u8, why, "add vectors only") != null);
+-    }
++test "a mode this reader does not apply is refused by name" {
++    const bytes = try writeFixture(.{ .mode = "scale" });
++    defer std.testing.allocator.free(bytes);
++    const why = try reason(bytes);
++    defer std.testing.allocator.free(why);
++    try std.testing.expect(std.mem.indexOf(u8, why, "add and project vectors only") != null);
++}
++
++test "a project vector at spec version 1 is refused: a projection needs version 3" {
++    const bytes = try writeFixture(.{ .mode = "project" });
++    defer std.testing.allocator.free(bytes);
++    const why = try reason(bytes);
++    defer std.testing.allocator.free(why);
++    try std.testing.expect(std.mem.indexOf(u8, why, "glp.spec_version 3") != null);
++}
++
++test "a spec-3 project vector at the fold site is accepted" {
++    const bytes = try writeFixture(.{ .mode = "project", .spec_version = 3, .hook_point = "hc_fold_pre_engram" });
++    defer std.testing.allocator.free(bytes);
++    var read = try readOk(bytes);
++    defer read.deinit();
++    try std.testing.expectEqual(glp.Mode.project, read.vector.mode);
++    try std.testing.expectEqualStrings("hc_fold_pre_engram", read.vector.hook_point);
++}
++
++test "spec version 3 without a mode is refused" {
++    const bytes = try writeFixture(.{ .mode = null, .spec_version = 3, .hook_point = "hc_fold_pre_engram" });
++    defer std.testing.allocator.free(bytes);
++    try refused(bytes);
++}
++
++test "spec version 3 with add mode is refused" {
++    const bytes = try writeFixture(.{ .mode = "add", .spec_version = 3, .hook_point = "hc_fold_pre_engram" });
++    defer std.testing.allocator.free(bytes);
++    try refused(bytes);
++}
++
++test "a project vector must name its fold site" {
++    const bytes = try writeFixture(.{ .mode = "project", .spec_version = 3, .hook_point = null });
++    defer std.testing.allocator.free(bytes);
++    const why = try reason(bytes);
++    defer std.testing.allocator.free(why);
++    try std.testing.expect(std.mem.indexOf(u8, why, "hc_fold_pre_engram") != null);
++}
++
++test "a project vector at the residual site is refused" {
++    const bytes = try writeFixture(.{ .mode = "project", .spec_version = 3, .hook_point = "residual_stream_post_layer" });
++    defer std.testing.allocator.free(bytes);
++    try refused(bytes);
++}
++
++test "a project direction that is not a unit vector is refused" {
++    const bytes = try writeFixture(.{ .mode = "project", .spec_version = 3, .hook_point = "hc_fold_pre_engram", .unit = false });
++    defer std.testing.allocator.free(bytes);
++    const why = try reason(bytes);
++    defer std.testing.allocator.free(why);
++    try std.testing.expect(std.mem.indexOf(u8, why, "unit vector") != null);
++}
++
++test "a producer writes a project vector the reader takes back" {
++    const a = std.testing.allocator;
++    const dir = try unitDir(a, 4, 0);
++    defer a.free(dir);
++    const layers = [_]glp.Layer{.{ .id = 1, .dir = dir }};
++    const bytes = try glp.write(a, .{ .mode = .project, .hook_point = glp.project_site, .layers = &layers });
++    defer a.free(bytes);
++    var read = try readOk(bytes);
++    defer read.deinit();
++    try std.testing.expectEqual(glp.Mode.project, read.vector.mode);
++    try std.testing.expectEqualStrings(glp.project_site, read.vector.hook_point);
++}
++
++test "a producer refuses a project vector at the residual site" {
++    const a = std.testing.allocator;
++    const dir = try unitDir(a, 4, 0);
++    defer a.free(dir);
++    const layers = [_]glp.Layer{.{ .id = 1, .dir = dir }};
++    try std.testing.expectError(error.BadGlpVector, glp.write(a, .{ .mode = .project, .hook_point = glp.residual_site, .layers = &layers }));
++}
++
++test "a producer refuses a project direction that is not a unit vector" {
++    const a = std.testing.allocator;
++    const dir = try a.alloc(f32, 4);
++    defer a.free(dir);
++    @memset(dir, 0.25);
++    const layers = [_]glp.Layer{.{ .id = 1, .dir = dir }};
++    try std.testing.expectError(error.BadGlpVector, glp.write(a, .{ .mode = .project, .hook_point = glp.project_site, .layers = &layers }));
+ }
+ 
+ test "a spec version this reader does not implement is refused" {
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f4360c4f..35b44e26 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -11,6 +11,7 @@ const float_linear = @import("float_linear.zig");
+ const partition = @import("partition.zig");
+ const block_attn = @import("block_attn.zig");
+ const block_index = @import("block_index.zig");
++const steer = @import("steer.zig");
+ const Config = config.Config;
+ const Arg = calls.Arg;
+ const Named = calls.Named;
+@@ -142,6 +143,8 @@ pub const Options = struct {
+     index_budget: i64 = 256 << 20,
+     /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
+     rows: bool = false,
++    /// GLP: the projection this window applies (null: none). Off is bit-identical to the unsteered model.
++    steer: ?*const steer.Plan = null,
+ 
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+@@ -396,6 +399,43 @@ pub const Emitter = struct {
+         return e.buf("w.x{d}", .{e.cur}, .bf16, &.{ e.n, 4 * @as(i64, e.cfg.hidden) });
+     }
+ 
++    /// GLP: project the four streams at the fold that consumes layer `row`'s FFN write; nothing when the
++    /// vector does not cover it. Post-fold, pre-Engram: the site the spec names `hc_fold_pre_engram`.
++    /// The caller has already materialized the fold into the current streams (in place) before calling this.
++    /// `tap` (optional) receives the projected mean for DSpark.
++    pub fn glpFold(e: *Emitter, row: u32, tap: ?Arg) !void {
++        const p = e.o.steer orelse return;
++        if (!p.steers(row)) return;
++        const D: i64 = e.cfg.hidden;
++        try e.ext("tf_dsv41_glp_v1.fold", &.{
++            try e.streams(),
++            try e.buf("s.glp.dirs", .{}, .f32, &.{ @as(i64, p.layers_total), @as(i64, p.hidden) }),
++            try e.buf("s.glp.alpha", .{}, .f32, &.{1}),
++            if (tap) |v| v else try e.empty(.bf16),
++            .{ .i = if (tap) |v| v.t.stride[0] else 0 },
++            .{ .i = @as(i64, row) },
++            .{ .i = e.n },
++            .{ .i = D },
++        });
++    }
++
++    /// GLP: project a layer's attention writer partial before the exchange, the spec's companion-writer rule.
++    /// Layer k's attention writer carries row k+1 (the mapping the vLLM and SGLang dsv41 rows use).
++    pub fn glpAttn(e: *Emitter, layer: u32) !void {
++        const p = e.o.steer orelse return;
++        const row = layer + 1;
++        if (row >= p.layers_total or !p.steers(row)) return;
++        const D: i64 = e.cfg.hidden;
++        try e.ext("tf_dsv41_glp_v1.rows", &.{
++            try e.buf("L.part", .{}, .bf16, &.{ e.n, D }),
++            try e.buf("s.glp.dirs", .{}, .f32, &.{ @as(i64, p.layers_total), @as(i64, p.hidden) }),
++            try e.buf("s.glp.alpha", .{}, .f32, &.{1}),
++            .{ .i = @as(i64, row) },
++            .{ .i = e.n },
++            .{ .i = D },
++        });
++    }
++
+     pub fn spare(e: *Emitter) !Arg {
+         return e.buf("w.x{d}", .{1 - e.cur}, .bf16, &.{ e.n, 4 * @as(i64, e.cfg.hidden) });
+     }
+@@ -714,13 +754,20 @@ pub const Emitter = struct {
+             if (i > 0) e.begin = .layer;
+             e.layer_ratio = e.cfg.compressRatio(L);
+             if (e.cfg.isEngram(L)) {
+-                // an Engram block after the first: the last exchange's post alone, Engram, then a site2 collapse
+-                if (i > 0) try moe.postOnly(e, null);
++                // an Engram block after the first: the post fold alone, then GLP's projection of the four
++                // copies (post-fold, pre-Engram), then Engram, then a site2 collapse over the steered streams
++                if (i > 0) {
++                    try moe.postOnly(e, null);
++                    try e.glpFold(L - 1, null);
++                }
+                 try moe.engram(e, L);
+                 try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .site2);
+-            } else try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .boundary);
++            } else {
++                try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .boundary);
++            }
+             try e.attention(L);
+             try e.prefetchF(L);
++            try e.glpAttn(L);
+             const D: i64 = e.cfg.hidden;
+             try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index dbf495c1..1ffd5300 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -18,6 +18,29 @@ fn coefs(e: *E, set: u1) ![3]Arg {
+     };
+ }
+ 
++/// DSpark's tap view at a boundary entering a target layer (`which` hc_attn, mode boundary); null otherwise.
++fn tapOf(e: *E, layer: ?u32, which: []const u8, mode: Mode) !?Arg {
++    if (!e.o.taps or mode != .boundary or !std.mem.eql(u8, which, "hc_attn")) return null;
++    const L = layer orelse return null;
++    const t = e.cfg.dspark_targets.items();
++    const j = std.mem.indexOfScalar(u32, t, L) orelse return null;
++    const D: i64 = e.cfg.hidden;
++    const w: i64 = @as(i64, @intCast(t.len)) * D;
++    return try e.view(.{ .buf = "w.taps" }, .bf16, &.{ e.n, D }, &.{ w, 1 }, @as(i64, @intCast(j)) * D * 2);
++}
++
++/// GLP spec 3 (hc_fold_pre_engram): the fold that consumes layer L-1's FFN write is the top-of-layer L
++/// boundary of a hc_attn site. Returns the direction row it carries (L-1), or null when the fold is not
++/// steered or does not happen here.
++fn glpFoldRow(e: *const E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool) ?u32 {
++    if (mode != .boundary or in_place or !std.mem.eql(u8, which, "hc_attn")) return null;
++    const L = layer orelse return null;
++    if (L == 0) return null;
++    const p = e.o.steer orelse return null;
++    if (!p.steers(L - 1)) return null;
++    return L - 1;
++}
++
+ /// One mHC site of layer L (`which`: hc_attn / hc_ffn), or the final norm (L null).
+ pub fn mhc(e: *E, layer: ?u32, which: []const u8, mode: Mode) !void {
+     return mhcInto(e, layer, which, mode, false);
+@@ -27,10 +50,19 @@ pub fn mhc(e: *E, layer: ?u32, which: []const u8, mode: Mode) !void {
+ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool) !void {
+     // past 16 rows or with TF_DSV41_MHC_PFDEC at the knob's rows: the wide path (block_wide.zig)
+     if (e.n > wide.cuda_rows or wide.pfOn(e, mode)) return wide.decode(e, layer, which, mode, in_place);
++    // GLP spec 3: materialize the fold in place (the post-only `_site`), project the four copies there,
++    // then collapse, mix and norm from the projected streams (the site2 site). The projection sits
++    // post-fold and pre-Engram; C, ssc, the mixes and the next coefficients all read it.
++    var m = mode;
++    if (glpFoldRow(e, layer, which, mode, in_place)) |row| {
++        try postOnly(e, null);
++        try e.glpFold(row, try tapOf(e, layer, which, mode));
++        m = .site2;
++    }
+     const n = e.n;
+     const D: i64 = e.cfg.hidden;
+-    const post = mode == .boundary or mode == .final;
+-    const mix = mode != .final;
++    const post = m == .boundary or m == .final;
++    const mix = m != .final;
+     const f0 = try e.empty(.f32);
+     const b0 = try e.empty(.bf16);
+     const x = try e.streams();
+@@ -47,15 +79,8 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         nw = try e.weight("L{d}.{s}", .{ L, if (std.mem.eql(u8, which, "hc_attn")) "attn_norm" else "ffn_norm" }, .f32, &.{D});
+     } else nw = try e.weight("norm", .{}, .f32, &.{D});
+     // DSpark's tap: the mean of the new streams at a boundary entering a target layer (not the window's first site)
+-    var tap: Arg = b0;
+-    if (e.o.taps and mode == .boundary and std.mem.eql(u8, which, "hc_attn")) if (layer) |L| {
+-        const t = e.cfg.dspark_targets.items();
+-        if (std.mem.indexOfScalar(u32, t, L)) |j| {
+-            const w: i64 = @as(i64, @intCast(t.len)) * D;
+-            tap = try e.view(.{ .buf = "w.taps" }, .bf16, &.{ n, D }, &.{ w, 1 }, @as(i64, @intCast(j)) * D * 2);
+-        }
+-    };
+-    const xout: Arg = switch (mode) {
++    const tap: Arg = (try tapOf(e, layer, which, m)) orelse b0;
++    const xout: Arg = switch (m) {
+         .site1, .site2 => b0,
+         .final => x,
+         .boundary => if (in_place) x else try e.spare(),
+@@ -64,7 +89,7 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+     const proj_mode = e.o.mhc_proj_defer % 10;
+     const proj_scope_ok = (e.o.mhc_proj_defer < 10) or (if (layer) |L| L < e.cfg.layers else false);
+     const proj_rows_ok = (e.n >= e.o.mhc_proj_min_rows);
+-    const use_proj_defer = (proj_mode > 0 and proj_scope_ok and proj_rows_ok and mode == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
++    const use_proj_defer = (proj_mode > 0 and proj_scope_ok and proj_rows_ok and m == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
+     if (use_proj_defer) {
+         // 0059: main stream runs 40-CTA ALL4 MIX=false boundary (1x x/g reads, 0 fn16, 4.5 KiB SMEM);
+         // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+@@ -104,14 +129,14 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         x,                                                                                                                                   xout,
+         // the exchange that ran last: the attention's partials at the FFN site, the MoE's at the next attention / final
+         if (post) try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }) else b0, if (post) prev[1] else f0,
+-        if (post) prev[2] else f0,                                                                                                           if (post or mode == .site2) prev[0] else f0,
++        if (post) prev[2] else f0,                                                                                                           if (post or m == .site2) prev[0] else f0,
+         hc[0],                                                                                                                               hc[1],
+         hc[2],                                                                                                                               try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+         try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }),                                                                                        tap,
+         nw,                                                                                                                                  try e.buf("w.out", .{}, .bf16, &.{ n, D }),
+         if (mix) next[0] else f0,                                                                                                            if (mix) next[1] else f0,
+         if (mix) next[2] else f0,                                                                                                            try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
+-        .{ .i = n },                                                                                                                         .{ .i = @backingInt(mode) },
++        .{ .i = n },                                                                                                                         .{ .i = @backingInt(m) },
+         .{ .f = E.dec(e.cfg.eps) },                                                                                                          .{ .f = E.dec(e.cfg.hc_eps) },
+         .{ .f = E.dec(e.cfg.hc_post_alpha) },                                                                                                .{ .i = e.cfg.hc_sinkhorn_iters },
+     });
+@@ -137,7 +162,7 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         });
+     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = -1 }, .{ .i = 0 } }); // the twin's binding, `r1` off: no tail
+     if (mix) e.coef = 1 - e.coef;
+-    if (mode == .boundary and !in_place) e.cur = 1 - e.cur;
++    if (m == .boundary and !in_place) e.cur = 1 - e.cur;
+ }
+ 
+ /// mhc.await_coefs: an mHC call reads the coefficients a deferred launch wrote: the main stream joins it first.
+@@ -388,8 +413,35 @@ pub fn engram(e: *E, L: u32) !void {
+ 
+ /// The final norm (mHC final) and this rank's head columns (fp32 logits).
+ pub fn finish(e: *E) !void {
+-    try mhc(e, null, "", .final);
+     const D: i64 = e.cfg.hidden;
++    const steered_row: ?u32 = blk: {
++        const p = e.o.steer orelse break :blk null;
++        if (e.cfg.layers == 0) break :blk null;
++        const row = e.cfg.layers - 1;
++        break :blk if (p.steers(row)) row else null;
++    };
++    if (steered_row) |row| {
++        // GLP spec 3: the post-loop fold is materialized in place (the post-only `_site`), projected over
++        // the four copies, then collapsed with the carried pre-mix and normed: the fold, the final norm
++        // and the head all read the steered stream.
++        const n = e.n;
++        const x = try e.streams();
++        const prev = try coefs(e, e.coef);
++        const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
++        const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
++        const b0 = try e.empty(.bf16);
++        const f0 = try e.empty(.f32);
++        // mhc_pf computes the collapse and the square sum; its mixes are unused (finish is COEF=false),
++        // so a zero fn buffer keeps the final independent of any layer's loaded fn weights.
++        const fn_zero = try e.buf("s.glp.dead.fn", .{}, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
++        try postOnly(e, null);
++        try e.glpFold(row, null);
++        try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
++            x, b0, b0, f0, f0, prev[0], fn_zero, part, c, b0,
++            .{ .i = n }, .{ .i = 2 },
++        });
++        try wide.finishNorm(e, part, c, try e.weight("norm", .{}, .f32, &.{D}));
++    } else try mhc(e, null, "", .final);
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
+     const logits = try e.buf("w.logits", .{}, .f32, &.{ e.n, V });
+     if (e.o.format != .release_fp8 and e.o.r1) {
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index e4c1cbd5..ce9f507c 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -338,15 +338,31 @@ pub const Seg = struct {
+             if (s.part == .decoder and i == 0) {
+                 // entered (forward._layers): the first block's attention site is the stash's
+             } else if (i == 0 or e.cfg.isEngram(L)) {
+-                // the run's first block, or an Engram block: post alone, Engram, then a site collapsing with the pre
+-                if (i > 0) try s.postOnly(try e.streams());
++                // the run's first block, or an Engram block: post alone, then (GLP) the projection of the
++                // four copies post-fold and pre-Engram, then Engram, then a site collapsing with the pre
++                if (i > 0) {
++                    try s.postOnly(try e.streams());
++                    try e.glpFold(L - 1, null);
++                }
+                 if (e.cfg.isEngram(L)) try s.engram(L);
+                 try s.site(L, "hc_attn", if (i == 0) .site1 else .site2);
+-            } else try s.site(L, "hc_attn", .boundary);
++            } else {
++                try s.site(L, "hc_attn", .boundary);
++            }
+             // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
+             if (s.part == .encoder and i + 1 == layers.len) return s.encoderEnd(L);
+             try s.attention(L);
+             if (s.short) try e.prefetchF(L);
++            // GLP: the companion writer projects this rank's partial before the exchange (layer L carries
++            // row L+1). A piecewise send has already gone out unsteered, so steering refuses that path
++            // instead of under-dosing silently.
++            if (e.o.steer) |p| {
++                const row = L + 1;
++                if (row < p.layers_total and p.steers(row)) {
++                    if (s.sent_attn) return error.UnsupportedGlpOverlap;
++                    try e.glpAttn(L);
++                }
++            }
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+             if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+             s.sent_attn = false;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index 75fc8321..00ff55f7 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -41,12 +41,25 @@ fn gathered(e: *E, which: []const u8) !Arg {
+ }
+ 
+ /// One mixing site of layer L (`which`: hc_attn / hc_ffn): site or boundary, then `_finish_k` (short: mhc_cuda).
+-pub fn site(s: *Seg, L: u32, which: []const u8, mode: moe.Mode) !void {
++pub fn site(s: *Seg, L: u32, which: []const u8, mode_in: moe.Mode) !void {
+     const e = s.e;
+     const pend = s.pend;
+     s.pend = 0;
+     // Short CUDA boundaries read all four old streams while separate CTAs write each new stream.
+-    if (s.short) return moe.mhc(e, L, which, mode);
++    if (s.short) return moe.mhc(e, L, which, mode_in);
++    var mode = mode_in;
++    // GLP spec 3 (hc_fold_pre_engram): the FFN-write fold at the top of layer L is materialized in place
++    // (post only), projected over the four copies there, then collapsed, mixed and normed from the steered
++    // streams (the site2 site). The whole segment is one buffer: a piecewise exchange under steering would
++    // let unsteered pieces out, so it is refused here.
++    if (mode == .boundary and std.mem.eql(u8, which, "hc_attn") and L > 0) {
++        if (e.o.steer) |p| if (p.steers(L - 1)) {
++            if (pend > 1) return error.UnsupportedGlpOverlap;
++            try s.postOnly(try e.streams());
++            try e.glpFold(L - 1, try tapOf(e, L, which, mode));
++            mode = .site2;
++        };
++    }
+     const n = e.n;
+     if (pend > 1 and mode == .boundary and n >= pend * pf_rows and n > split_rows) return s.sitePieces(L, which, pend, true);
+     // TF_DSV41_MHC_SITE_ROWS: the boundary in row pieces, each piece's inputs still in L2 for its `_finish_k`
+@@ -193,7 +206,26 @@ pub fn final(s: *Seg) !void {
+     const prev = try coefs(e, e.coef);
+     const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
+     const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
+-    try s.siteTriton(x, x, try gathered(e, ""), prev, prev[0], null, part, c, null, 2, false);
++    const steered_row: ?u32 = blk: {
++        const p = e.o.steer orelse break :blk null;
++        if (e.cfg.layers == 0) break :blk null;
++        break :blk if (p.steers(e.cfg.layers - 1)) e.cfg.layers - 1 else null;
++    };
++    if (steered_row) |row| {
++        // GLP spec 3: the post-loop fold is materialized in place (post only), projected over the four
++        // copies, then collapsed with the carried pre-mix and normed: the fold and the final norm read
++        // the steered stream. mhc_pf computes the collapse and its square sum; its mixes are unused
++        // (finish is COEF=false), so a zero fn buffer keeps the final independent of layer weights.
++        const b0 = try e.empty(.bf16);
++        const f0 = try e.empty(.f32);
++        const fn_zero = try e.buf("s.glp.dead.fn", .{}, .bf16, &.{ 6 * @as(i64, e.cfg.hc_mult), 4 * D });
++        try s.postOnly(try e.streams());
++        try e.glpFold(row, null);
++        try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
++            x, b0, b0, f0, f0, prev[0], fn_zero, part, c, b0,
++            .{ .i = n }, .{ .i = @backingInt(moe.Mode.site2) },
++        });
++    } else try s.siteTriton(x, x, try gathered(e, ""), prev, prev[0], null, part, c, null, 2, false);
+     try s.finish(null, prev, try e.weight("norm", .{}, .f32, &.{D}), part, c, 0);
+     // the head: the decode path's linear (prefill_mm.fast off), upstream's 128 rows a launch
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 4cf2d000..1fb5f80a 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -4,6 +4,7 @@ const block = @import("block.zig");
+ const block_stage = @import("block_stage.zig");
+ const calls = @import("block_calls.zig");
+ const listing = @import("widths_listing.zig");
++const steer = @import("steer.zig");
+ const Config = @import("config.zig").Config;
+ fn widths(a: std.mem.Allocator) !block.Widths {
+     var w: block.Widths = .{};
+@@ -117,6 +118,179 @@ test "decode emitter rejects zero world before divisions" {
+     const c: Config = .{};
+     try t.expectError(error.InvalidBlock, block.emit(a, &c, &w, .{ .world = 0 }, &.{0}, 1, 0, false));
+ }
++fn glpFoldRowOf(call: calls.Call) i64 {
++    return call.args[5].arg.i;
++}
++
++fn tritonArg(call: calls.Call, name: []const u8) ?calls.Arg {
++    for (call.args) |x| if (std.mem.eql(u8, x.name, name)) return x.arg;
++    return null;
++}
++
++fn requirePostOnly(call: calls.Call) !void {
++    try t.expectEqualStrings("_site", call.name);
++    try t.expect(tritonArg(call, "POST_ON").?.b);
++    try t.expectEqual(@as(i64, 0), tritonArg(call, "COLLAPSE").?.i);
++    try t.expect(!tritonArg(call, "MIX").?.b);
++}
++
++test "GLP: steering off emits no projection; covered layers emit at their fold and attention writer" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++
++    // Off is the unsteered model: not one projection call.
++    const plain = try block.emit(a, &c, &w, .{}, &.{ 4, 5, 6 }, 8, 0, false);
++    for (plain) |call| try t.expect(!std.mem.startsWith(u8, call.name, "tf_dsv41_glp_v1"));
++
++    const dir = try a.alloc(f32, c.hidden);
++    @memset(dir, 0);
++    dir[0] = 1;
++    const layers = [_]steer.Layer{ .{ .id = 4, .dir = dir }, .{ .id = 5, .dir = dir }, .{ .id = 6, .dir = dir } };
++    const plan = try steer.init(a, .{ .alpha = 1.0, .hidden = c.hidden, .layers_total = c.layers, .layers = &layers });
++    const steered = try block.emit(a, &c, &w, .{ .steer = plan }, &.{ 4, 5, 6 }, 8, 0, false);
++
++    var folds: [4]i64 = undefined;
++    var seen_folds: usize = 0;
++    var attn: [4]i64 = undefined;
++    var seen_attn: usize = 0;
++    for (steered, 0..) |call, i| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.fold")) {
++            folds[seen_folds] = glpFoldRowOf(call);
++            seen_folds += 1;
++            // The fold is already materialized in place (post-only `_site`) before the projection runs,
++            // and the site2 collapse/mix/norm that follows reads the projected streams.
++            try requirePostOnly(steered[i - 1]);
++            try t.expectEqualStrings("tf_dsv41_mhc_cuda_v1.run", steered[i + 1].name);
++            try t.expectEqual(@as(i64, 2), steered[i + 1].args[19].arg.i);
++            try t.expect(call.begin == .none);
++        }
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.rows")) {
++            attn[seen_attn] = call.args[3].arg.i;
++            seen_attn += 1;
++        }
++    }
++    // Layers 5 and 6 fold rows 4 and 5 (layer 4 is the window's first: no fold).
++    // Writers: layer 4 carries row 5, layer 5 carries row 6; layer 6's row 7 is not covered.
++    try t.expectEqual(@as(usize, 2), seen_folds);
++    try t.expectEqualSlices(i64, &.{ 4, 5 }, folds[0..seen_folds]);
++    try t.expectEqual(@as(usize, 2), seen_attn);
++    try t.expectEqualSlices(i64, &.{ 5, 6 }, attn[0..seen_attn]);
++
++    // The post-only `_site` opens the layer whose fold it materializes, so the mixing site and the norm
++    // that follow read the steered residual.
++    var openers: [4]i64 = undefined;
++    var seen_openers: usize = 0;
++    for (steered) |call| {
++        if (std.mem.eql(u8, call.name, "_site") and call.begin == .layer) {
++            try requirePostOnly(call);
++            openers[seen_openers] = 1;
++            seen_openers += 1;
++        }
++    }
++    try t.expectEqual(@as(usize, 2), seen_openers);
++}
++
++test "GLP: a prompt segment steers its folds and its attention writer, and refuses a piecewise send" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    const c: Config = .{};
++    // the routed widths the prefill MoE path needs, as the other prefill tests set them
++    try w.gm.put(a, 2, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    try w.gm.put(a, 3, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    const dir = try a.alloc(f32, c.hidden);
++    @memset(dir, 0);
++    dir[0] = 1;
++    const layers = [_]steer.Layer{ .{ .id = 2, .dir = dir }, .{ .id = 3, .dir = dir } };
++    const plan = try steer.init(a, .{ .alpha = 1.0, .hidden = c.hidden, .layers_total = c.layers, .layers = &layers });
++    const pf = @import("block_prefill.zig");
++
++    // Off: not one projection in a prompt segment either.
++    const plain = try pf.emitPrefill(a, &c, &w, .{}, &.{ 2, 3 }, 64, 0, true);
++    for (plain) |call| try t.expect(!std.mem.startsWith(u8, call.name, "tf_dsv41_glp_v1"));
++
++    const steered = try pf.emitPrefill(a, &c, &w, .{ .steer = plan }, &.{ 2, 3 }, 64, 0, true);
++    var folds: [4]i64 = undefined;
++    var seen_folds: usize = 0;
++    var rows: [4]i64 = undefined;
++    var seen_rows: usize = 0;
++    for (steered, 0..) |call, i| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.fold")) {
++            folds[seen_folds] = glpFoldRowOf(call);
++            seen_folds += 1;
++            try requirePostOnly(steered[i - 1]);
++            try t.expectEqualStrings("_site", steered[i + 1].name);
++            try t.expect(!tritonArg(steered[i + 1], "POST_ON").?.b);
++            try t.expectEqual(@as(i64, 2), tritonArg(steered[i + 1], "COLLAPSE").?.i);
++            try t.expect(tritonArg(steered[i + 1], "MIX").?.b);
++        }
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.rows")) {
++            rows[seen_rows] = call.args[3].arg.i;
++            seen_rows += 1;
++        }
++    }
++    try t.expectEqual(@as(usize, 1), seen_folds); // 2's fold opens layer 3
++    try t.expectEqualSlices(i64, &.{2}, folds[0..seen_folds]);
++    try t.expectEqual(@as(usize, 1), seen_rows); // layer 2's attention writer carries row 3; layer 3's would carry row 4
++    try t.expectEqualSlices(i64, &.{3}, rows[0..seen_rows]);
++
++    // TF_DSV41_PF_OVERLAP sends each partial before a whole-buffer projection could run, so steering refuses it.
++    try t.expectError(error.UnsupportedGlpOverlap, pf.emitPrefill(a, &c, &w, .{ .steer = plan, .pf_overlap = 2, .branches = true, .world = 2 }, &.{ 2, 3 }, 1024, 0, true));
++}
++
++test "GLP: the post-loop fold (decode and prefill) is materialized, projected, then collapsed and normed" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    const c: Config = .{};
++    const dir = try a.alloc(f32, c.hidden);
++    @memset(dir, 0);
++    dir[0] = 1;
++    // Only row 39 is covered: the final fold is steered, nothing else.
++    const layers = [_]steer.Layer{.{ .id = 39, .dir = dir }};
++    const plan = try steer.init(a, .{ .alpha = 1.0, .hidden = c.hidden, .layers_total = c.layers, .layers = &layers });
++
++    // Decode final (n <= 16): post-only `_site`, the projection at row 39, mhc_pf's collapse, then the norm.
++    const dec = try block.emit(a, &c, &w, .{ .steer = plan }, &.{ 2, 3 }, 8, 0, true);
++    var found = false;
++    for (dec, 0..) |call, i| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.fold")) {
++            found = true;
++            try t.expectEqual(@as(i64, 39), glpFoldRowOf(call));
++            try requirePostOnly(dec[i - 1]);
++            try t.expectEqualStrings("tf_dsv41_mhc_pf_v1.run", dec[i + 1].name);
++            try t.expectEqual(@as(i64, 2), dec[i + 1].args[11].arg.i);
++            try t.expectEqualStrings("_finish_k", dec[i + 2].name);
++            try t.expect(!tritonArg(dec[i + 2], "COEF").?.b);
++        }
++    }
++    try t.expect(found);
++
++    // Prefill final (n = 64): the same sequence, with the segment's post-only `_site`.
++    try w.gm.put(a, 2, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    try w.gm.put(a, 3, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    const pf = @import("block_prefill.zig");
++    const pre = try pf.emitPrefill(a, &c, &w, .{ .steer = plan }, &.{ 2, 3 }, 64, 0, true);
++    found = false;
++    for (pre, 0..) |call, i| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.fold")) {
++            found = true;
++            try t.expectEqual(@as(i64, 39), glpFoldRowOf(call));
++            try requirePostOnly(pre[i - 1]);
++            try t.expectEqualStrings("tf_dsv41_mhc_pf_v1.run", pre[i + 1].name);
++            try t.expectEqual(@as(i64, 2), pre[i + 1].args[11].arg.i);
++            try t.expectEqualStrings("_finish_k", pre[i + 2].name);
++            try t.expect(!tritonArg(pre[i + 2], "COEF").?.b);
++        }
++    }
++    try t.expect(found);
++}
++
+ test "decode emitter rejects empty row windows" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+@@ -324,3 +498,67 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
+     }
+     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+ }
++
++test "GLP: recipe options (r1, defer, proj defer, site rows, taps) emit steered decode and prefill programs" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    for (0..40) |L| try w.gm.put(a, @intCast(L), .{ (1 << 3) | (1 << 4), (1 << 3) | (1 << 4) });
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const c: Config = .{};
++    const dir = try a.alloc(f32, c.hidden);
++    @memset(dir, 0);
++    dir[0] = 1;
++    const ids = try a.alloc(steer.Layer, 39);
++    for (ids, 1..) |*l, id| l.* = .{ .id = @intCast(id), .dir = dir };
++    const plan = try steer.init(a, .{ .alpha = 1.0, .hidden = c.hidden, .layers_total = c.layers, .layers = ids });
++    var o: block.Options = .{ .limit = 8192, .rope_rows = 10240, .r1 = true, .taps = true, .mhc_defer = true, .mhc_site_rows = 512, .steer = plan };
++    if (@hasField(block.Options, "mhc_proj_defer")) {
++        o.mhc_proj_defer = 14;
++        o.mhc_proj_min_rows = 6;
++    }
++
++    // Decode: all folds 1..38 at the layer boundaries, the final fold 39, writers 1..39; taps at target layers 37..39.
++    const dec = try block.emit(a, &c, &w, o, &backbone, 8, 4080, true);
++    var folds = std.ArrayList(i64).empty;
++    var rows = std.ArrayList(i64).empty;
++    var tap_rows = std.ArrayList(i64).empty;
++    for (dec, 0..) |call, i| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.fold")) {
++            const row = glpFoldRowOf(call);
++            try folds.append(a, row);
++            try requirePostOnly(dec[i - 1]);
++            if (call.args[3].arg.t.shape[0] != 0) {
++                try t.expect(call.args[3].arg.t.shape[0] == 8 and call.args[4].arg.i == 3 * c.hidden);
++                try tap_rows.append(a, row);
++            }
++        }
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.rows")) try rows.append(a, call.args[3].arg.i);
++    }
++    try t.expectEqual(@as(usize, 39), folds.items.len);
++    for (folds.items, 1..) |row, want| try t.expectEqual(@as(i64, @intCast(want)), row);
++    try t.expectEqual(@as(usize, 39), rows.items.len);
++    for (rows.items, 1..) |row, want| try t.expectEqual(@as(i64, @intCast(want)), row);
++    try t.expectEqualSlices(i64, &.{ 36, 37, 38 }, tap_rows.items);
++
++    // Prefill: every fold and writer again, with the 512-row site pieces active on the unsteered hc_ffn sites.
++    const pf = @import("block_prefill.zig");
++    var po = o;
++    po.world = 2;
++    po.rank = 0;
++    const pre = try pf.emitPrefill(a, &c, &w, po, &backbone, 1024, 0, true);
++    folds.clearRetainingCapacity();
++    rows.clearRetainingCapacity();
++    for (pre, 0..) |call, i| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.fold")) {
++            const row = glpFoldRowOf(call);
++            try folds.append(a, row);
++            try requirePostOnly(pre[i - 1]);
++        }
++        if (std.mem.eql(u8, call.name, "tf_dsv41_glp_v1.rows")) try rows.append(a, call.args[3].arg.i);
++    }
++    try t.expectEqual(@as(usize, 39), folds.items.len);
++    try t.expectEqual(@as(usize, 39), rows.items.len);
++}
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index 8ba703c7..c009221d 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -25,14 +25,54 @@ fn coefs(e: *E, set: u1) ![3]Arg {
+ }
+ 
+ /// One mHC site of layer L (`which`: hc_attn / hc_ffn) or the final norm (L null) for a window of more than 16 rows.
+-pub fn mhc(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool, norm: ?[]const u8, tap: ?Arg) !void {
++pub fn mhc(e: *E, layer: ?u32, which: []const u8, mode_in: Mode, in_place: bool, norm: ?[]const u8, tap_in: ?Arg) !void {
+     const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const hm: i64 = e.cfg.hc_mult;
++    var mode = mode_in;
++    var tap = tap_in;
++    // GLP spec 3 (hc_fold_pre_engram): the FFN-write fold at the top of layer L is materialized in place
++    // (post-only `_site`), projected over the four copies, then collapsed, mixed and normed from the
++    // projected streams (the site2 site); the projection sits post-fold and pre-Engram.
++    if (mode == .boundary and !in_place and std.mem.eql(u8, which, "hc_attn")) {
++        if (layer) |L| if (L > 0) if (e.o.steer) |p| if (p.steers(L - 1)) {
++            const pf0 = pfOn(e, mode);
++            if ((n <= cuda_rows and !pf0) or n > max_rows) return error.WideRows;
++            // PFDEC's deferred coefficients: the post fold reads them; the join attaches to postOnly's `_site`
++            moe.awaitCoefs(e);
++            try moe.postOnly(e, null);
++            try e.glpFold(L - 1, tap);
++            mode = .site2;
++            tap = null;
++        };
++    }
++    // GLP spec 3: the post-loop final fold is materialized in place, projected, collapsed with the carried
++    // pre-mix and normed (the same `_site` post-only + mhc_pf collapse + `_finish_k` norm-only sequence).
++    if (mode == .final) {
++        if (e.o.steer) |p| if (e.cfg.layers > 0 and p.steers(e.cfg.layers - 1)) {
++            if (n <= cuda_rows or n > max_rows) return error.WideRows;
++            moe.awaitCoefs(e);
++            const x = try e.streams();
++            const prev = try coefs(e, e.coef);
++            const part = try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 });
++            const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D });
++            const b0 = try e.empty(.bf16);
++            const f0 = try e.empty(.f32);
++            const fn_zero = try e.buf("s.glp.dead.fn", .{}, .bf16, &.{ 6 * hm, hm * D });
++            try moe.postOnly(e, null);
++            try e.glpFold(e.cfg.layers - 1, null);
++            try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
++                x, b0, b0, f0, f0, prev[0], fn_zero, part, c, b0,
++                .{ .i = n }, .{ .i = 2 },
++            });
++            try finishK(e, null, part, c, try normOf(e, layer, which, norm));
++            return;
++        };
++    }
+     const pf = pfOn(e, mode);
+     if ((n <= cuda_rows and !pf) or n > max_rows) return error.WideRows;
+     // PFDEC's deferred coefficients (MHC_DEFER): this site reads them (a no-op without a pending launch)
+     moe.awaitCoefs(e);
+-    const D: i64 = e.cfg.hidden;
+-    const hm: i64 = e.cfg.hc_mult;
+     const post = mode == .boundary or mode == .final;
+     const mix = mode != .final;
+     const x = try e.streams();
+@@ -89,7 +129,7 @@ pub fn mhc(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool, no
+         .{ .name = "COLLAPSE", .arg = .{ .i = collapse } },                            .{ .name = "MIX", .arg = .{ .b = mix } },
+         .{ .name = "TAP_ON", .arg = .{ .b = tap != null } },                           .{ .name = "SPLIT", .arg = .{ .b = split } },
+     });
+-    try finishK(e, if (mix) .{ layer.?, which, next } else null, part, c, try normOf(e, layer, which, norm));
++    try finishK(e, if (mix) FinishCoef{ .layer = layer.?, .which = which, .next = next } else null, part, c, try normOf(e, layer, which, norm));
+     if (mix) e.coef = 1 - e.coef;
+     if (spare) e.cur = 1 - e.cur;
+ }
+@@ -107,19 +147,22 @@ fn normOf(e: *E, layer: ?u32, which: []const u8, norm: ?[]const u8) !Arg {
+     return e.weight("{s}", .{norm orelse "norm"}, .f32, &.{D});
+ }
+ 
++/// A mixing site's next-coefficient set for `_finish_k`.
++pub const FinishCoef = struct { layer: u32, which: []const u8, next: [3]Arg };
++
+ /// The mHC finish kernel: with `coef` also the next site's coefficients, else the normed input alone.
+-fn finishK(e: *E, coef: ?struct { u32, []const u8, [3]Arg }, part: Arg, c: Arg, nw: Arg) !void {
++fn finishK(e: *E, coef: ?FinishCoef, part: Arg, c: Arg, nw: Arg) !void {
+     const n = e.n;
+     const D: i64 = e.cfg.hidden;
+     const hm: i64 = e.cfg.hc_mult;
+     const mix = coef != null;
+     try e.triton("_finish_k", .{ n, 1, 1 }, &.{
+         .{ .name = "PART", .arg = part },
+-        .{ .name = "BASE", .arg = if (coef) |k| try e.weight("L{d}.{s}.base", .{ k[0], k[1] }, .f32, &.{6 * hm}) else part },
+-        .{ .name = "SCALE", .arg = if (coef) |k| try e.weight("L{d}.{s}.scale", .{ k[0], k[1] }, .f32, &.{3}) else part },
+-        .{ .name = "PRE", .arg = if (coef) |k| k[2][0] else part },
+-        .{ .name = "POST", .arg = if (coef) |k| k[2][1] else part },
+-        .{ .name = "COMB", .arg = if (coef) |k| k[2][2] else part },
++        .{ .name = "BASE", .arg = if (coef) |k| try e.weight("L{d}.{s}.base", .{ k.layer, k.which }, .f32, &.{6 * hm}) else part },
++        .{ .name = "SCALE", .arg = if (coef) |k| try e.weight("L{d}.{s}.scale", .{ k.layer, k.which }, .f32, &.{3}) else part },
++        .{ .name = "PRE", .arg = if (coef) |k| k.next[0] else part },
++        .{ .name = "POST", .arg = if (coef) |k| k.next[1] else part },
++        .{ .name = "COMB", .arg = if (coef) |k| k.next[2] else part },
+         .{ .name = "C", .arg = c },
+         .{ .name = "NW", .arg = nw },
+         .{ .name = "OUT", .arg = try e.buf("w.out", .{}, .bf16, &.{ n, D }) },
+@@ -136,6 +179,11 @@ fn finishK(e: *E, coef: ?struct { u32, []const u8, [3]Arg }, part: Arg, c: Arg,
+     });
+ }
+ 
++/// The normed input alone from the collapse (`part`'s square sums, `c`): `_finish_k` with COEF off.
++pub fn finishNorm(e: *E, part: Arg, c: Arg, nw: Arg) !void {
++    return finishK(e, null, part, c, nw);
++}
++
+ /// block_moe.mhcInto's call for a window of more than 16 rows (`mode`: block_moe.Mode), with its DSpark tap.
+ pub fn decode(e: *E, layer: ?u32, which: []const u8, mode: anytype, in_place: bool) !void {
+     const m = std.meta.stringToEnum(Mode, @tagName(mode)).?;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index e4811f5c..59a8f997 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -36,6 +36,8 @@ pub fn operators(f: dk.ops.Functions) void {
+     note(f.topk_keys, 1024, 0, 1);
+     note(f.topk_keys_wide, 1024, 0, 1);
+     inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather" }) |name| note(@field(f, name), 256, 0, 1);
++    // GLP spec-3: one block a row, 256 threads, the reduction in static shared memory
++    inline for (.{ "glp_fold", "glp_rows" }) |name| note(@field(f, name), 256, 0, 1);
+     if (f.kv_pack) |fun| note(fun, 256, 0, 1);
+     if (f.kv_dedup) |row| for (row) |fun| {
+         note(fun, 256, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index ad33b1a9..6ce22e3d 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -36,6 +36,8 @@ const l2pf_mod = @import("l2pf.zig");
+ const iface = @import("draft/iface.zig");
+ const cuda_stage = @import("cuda_stage.zig");
+ const stage = @import("stage_range.zig");
++const api = @import("engine_api");
++const steer = @import("steer.zig");
+ 
+ /// The files `boot` opens under TF_DSV41_ASSETS, and the refusal that names them when it is unset (serve_engine.zig).
+ pub const asset_names = struct {
+@@ -59,6 +61,8 @@ pub const Options = struct {
+     stage_rank: ?stage.Rank = null,
+     /// TP=1 or TP=2 front stage (layers 0..31 + embedding, CED prefill + graphed decode) feeding a Metal tail
+     front_stage: bool = false,
++    /// --glp: the projection this rank applies at the fold and the attention writer (null: none)
++    glp: ?api.glp.Glp = null,
+ };
+ 
+ pub const frontStageEnv = cuda_stage.frontStageEnv;
+@@ -130,6 +134,8 @@ pub const Model = struct {
+     grammar: ?*gg.Masks = null,
+     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
+     l2pf: ?*l2pf_mod.L2pf = null,
++    /// GLP: the projection in force (null: none), uploaded once after the buffer plan binds
++    steer: ?*steer.Plan = null,
+ 
+     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
+     pub fn draftPass(m: *Model) ?iface.Pass {
+@@ -236,6 +242,18 @@ pub const Model = struct {
+         // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
+         so.resident_bytes = try @import("session_budget.zig").agree(&m.session.plan, so.resident_bytes, o.prompt_cache_gib);
+         m.cfg = try Config.readBound(gpa, io, pack_dir, o.bound, false);
++        // --glp: the vector's directions as this checkpoint's plan. This family applies spec-3 project
++        // vectors at the fold site only; an additive vector has no site here and is refused by name.
++        if (o.glp) |g| {
++            if (g.vector.mode != .project or !std.mem.eql(u8, g.vector.hook_point, api.glp.project_site)) return error.SteeringUnsupported;
++            // Disaggregated CUDA stages and the headless front stage finish the last FFN post outside the
++            // layer loop (`postOnly` in block_stage.zig): GLP does not steer those handovers, so refuse.
++            if (o.stage_rank != null or o.front_stage) return error.SteeringUnsupported;
++            const ls = try gpa.alloc(steer.Layer, g.vector.layers.len);
++            defer gpa.free(ls);
++            for (g.vector.layers, 0..) |l, i| ls[i] = .{ .id = l.id, .dir = l.dir };
++            m.steer = try steer.init(gpa, .{ .alpha = g.alpha, .hidden = @intCast(m.cfg.hidden), .layers_total = m.cfg.layers, .layers = ls, .file_sha256 = g.vector.file_sha256, .tensor_sha256 = g.vector.sha256 });
++        }
+         // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
+         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
+         try @import("block_admission.zig").serving(&m.cfg, world);
+@@ -333,7 +351,7 @@ pub const Model = struct {
+         }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .steer = m.steer }, &m.runner, comm);
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+@@ -392,6 +410,13 @@ pub const Model = struct {
+         tr.plan(bp.totals());
+         try m.runner.bind(&bp);
+         tr.step("buffer plan", cuda.usage(false));
++        // GLP: the directions and the strength into their persistent roles, once. Every rank uploads the
++        // same rows, so both Sparks project with the same directions at the same site.
++        if (m.steer) |p| {
++            try m.f.upload(m.runner.addressOf("s.glp.dirs") orelse return error.Unbound, std.mem.sliceAsBytes(p.rows));
++            var alpha = [1]f32{p.alpha};
++            try m.f.upload(m.runner.addressOf("s.glp.alpha") orelse return error.Unbound, std.mem.sliceAsBytes(&alpha));
++        }
+         const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
+         for (bp.sizes.keys()) |role| {
+             if (buffers.scopeOf(role) != .persistent) continue;
+@@ -554,6 +579,7 @@ pub const Model = struct {
+         m.ctx.deinit();
+         m.driver.close();
+         m.arena.deinit();
++        if (m.steer) |p| steer.deinit(gpa, p);
+         detachRetained(m);
+         gpa.destroy(m);
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 4527ebdb..8dbf56ff 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -447,6 +447,14 @@ const Ds = struct {
+     }
+ };
+ 
++/// The drafter is not steered: its layers carry no calibrated GLP directions, and its taps already hold the
++/// target's steered hidden states. Every draft program runs with the forward's steer plan cleared.
++fn plainOpts(o: block.Options) block.Options {
++    var x = o;
++    x.steer = null;
++    return x;
++}
++
+ /// An ingest of `n` rows from row `skip` of "w.taps" (arena-owned by `a`).
+ pub fn emitIngest(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64) ![]calls.Call {
+     return emitIngestAt(a, cfg, w, o, n, skip, .{});
+@@ -454,7 +462,7 @@ pub fn emitIngest(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widt
+ 
+ /// TF_DSV41_DRAFT_BATCH_PROJ: main_proj + main_norm of `n` taps rows in one call; rows stay independent, bit for bit.
+ pub fn emitIngestProj(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, taps_role: []const u8) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = n, .start = 0 };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = .{ .taps_role = taps_role } };
+     try d.ingestProj(skip);
+     return e.out.items;
+@@ -462,7 +470,7 @@ pub fn emitIngestProj(a: std.mem.Allocator, cfg: *const Config, w: *const block.
+ 
+ /// The rest of a slot's ingest after emitIngestProj: `n` rows of "w.ds.mx" from `mx_row` into slot `sl.slot`'s rings.
+ pub fn emitIngestBlocks(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, mx_row: i64, sl: Slots) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0, .begin = .none };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = n, .start = 0, .begin = .none };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = sl };
+     try d.ingestBlocks(mx_row);
+     return e.out.items;
+@@ -470,7 +478,7 @@ pub fn emitIngestBlocks(a: std.mem.Allocator, cfg: *const Config, w: *const bloc
+ 
+ /// An ingest of `n` rows from row `skip` of `sl.taps_role` into slot `sl.slot`'s rings.
+ pub fn emitIngestAt(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, sl: Slots) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = n, .start = 0 };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = sl };
+     try d.ingest(skip);
+     return e.out.items;
+@@ -501,7 +509,7 @@ pub const chain_rb = 32;
+ /// TF_DSV41_DRAFT_CHAIN: the `_chain` kernel over `slots` slots of `n` rows, `c` candidates a row, optional conf head.
+ pub fn emitChain(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, slots: i64, c: i64, conf: bool) ![]calls.Call {
+     if (c > chain_kp) return error.CandidateWidth;
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = slots * n, .start = 0 };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = slots * n, .start = 0 };
+     const S = slots;
+     const R: i64 = cfg.dspark_markov_rank;
+     const D: i64 = cfg.hidden;
+@@ -531,7 +539,7 @@ pub fn emitChain(a: std.mem.Allocator, cfg: *const Config, w: *const block.Width
+ 
+ /// A pass of `n` rows (the block: dspark_block).
+ pub fn emitPass(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = n, .start = 0 };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window } };
+     try d.pass();
+     if (o.holdsDeferred(e.n)) calls.holdDeferred(e.out.items);
+@@ -540,7 +548,7 @@ pub fn emitPass(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths
+ 
+ /// A pass over `slots` slots of `n` rows each (row mode over `ring_slots` stacked rings; statics by `Layout.of`).
+ pub fn emitPassSlots(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, slots: i64, ring_slots: i64) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = slots * n, .start = 0 };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = slots * n, .start = 0 };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window, .lay = Layout.of(slots, n, cfg.window) }, .sl = .{ .ring_slots = ring_slots } };
+     try d.pass();
+     if (o.holdsDeferred(e.n)) calls.holdDeferred(e.out.items);
+@@ -550,7 +558,7 @@ pub fn emitPassSlots(a: std.mem.Allocator, cfg: *const Config, w: *const block.W
+ /// Like `emitPassSlots`, compacting `slots * n -> slots * emit_j` out-of-place right after final-layer attention (0052b).
+ pub fn emitPassSlotsCompact(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, emit_j: i64, slots: i64, ring_slots: i64) ![]calls.Call {
+     const full_n = slots * n;
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = full_n, .start = 0 };
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = plainOpts(o), .n = full_n, .start = 0 };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window, .lay = Layout.of(slots, n, cfg.window) }, .sl = .{ .ring_slots = ring_slots }, .compact_slots = slots, .compact_j = emit_j };
+     try d.pass();
+     if (o.holdsDeferred(full_n)) calls.holdDeferred(e.out.items);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 2c424a4f..60755eb7 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -50,6 +50,9 @@ pub const Functions = struct {
+     swiglu: cuda.Function,
+     add: cuda.Function,
+     add_bf16: cuda.Function,
++    /// GLP (spec 3): the fold-site projection over the four streams, and the attention writer's rows.
++    glp_fold: cuda.Function,
++    glp_rows: cuda.Function,
+     kv_dense: cuda.Function,
+     /// kvsplit's compact pack (TF_DSV41_KV_SPLIT_COMPACT); null in a fatbin built before it
+     kv_pack: ?cuda.Function = null,
+@@ -151,6 +154,8 @@ pub const Functions = struct {
+         f.swiglu = try m_pw.function("_ZN15dsv41_pointwise13swiglu_kernelEPKfxS1_xPfxif");
+         f.add = try m_pw.function("_ZN15dsv41_pointwise10add_kernelEPfPKfx");
+         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
++        f.glp_fold = try m_pw.function("tf_glp_fold");
++        f.glp_rows = try m_pw.function("tf_glp_rows");
+         f.kv_dense = try m_kv.function("_ZN13dsv41_kvsplit12dense_kernelENS_9DenseArgsE");
+         f.kv_gather = try m_kv.function("_ZN13dsv41_kvsplit13gather_kernelEPKhjPKjjPh");
+         f.kv_pack = m_kv.function("_ZN13dsv41_kvsplit11pack_kernelENS_8PackArgsE") catch null;
+@@ -401,6 +406,35 @@ pub const Ops = struct {
+         try o.go(o.f.mhc_proj_coef, .{ mhc.NB, 4, 1 }, mhc.NT, 0, null, &args);
+     }
+ 
++    /// GLP: project the four streams at `layer`'s fold; every copy takes the mean's projection. `tap` (nullable)
++    /// receives the projected mean for DSpark, row stride `tap_stride` elements.
++    pub fn glpFold(o: Ops, x: u64, dirs: u64, alpha: u64, tap: u64, tap_stride: i64, layer: u32, rows: u32, hidden: u32) !void {
++        if (rows == 0 or hidden == 0) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(x);
++        args.add(dirs);
++        args.add(alpha);
++        args.add(tap);
++        args.add(tap_stride);
++        args.add(layer);
++        args.add(rows);
++        args.add(hidden);
++        try o.go(o.f.glp_fold, .{ rows, 1, 1 }, 256, 0, null, &args);
++    }
++
++    /// GLP: project one row-major bf16 buffer, a layer's attention writer partial.
++    pub fn glpRows(o: Ops, x: u64, dirs: u64, alpha: u64, layer: u32, rows: u32, hidden: u32) !void {
++        if (rows == 0 or hidden == 0) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(x);
++        args.add(dirs);
++        args.add(alpha);
++        args.add(layer);
++        args.add(rows);
++        args.add(hidden);
++        try o.go(o.f.glp_rows, .{ rows, 1, 1 }, 256, 0, null, &args);
++    }
++
+     /// dsv41_mhc_pf_run_cuda: `tap` = a tap buffer is given.
+     pub fn mhcSite(o: Ops, a: mhc_pf.Args, mode: u32, fn32: bool, tap: bool) !void {
+         const i = try mhc_pf.instance(a, mode, fn32, tap);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index da6ac088..879107ec 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -201,6 +201,8 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "run")) return mhcRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "proj_coef")) return mhcProjCoef(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_glp_v1") and is(func, "fold")) return replay_ops.glpFold(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_glp_v1") and is(func, "rows")) return replay_ops.glpRows(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.linears(s), func, args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index ed03dfa7..e7f20a7e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -143,6 +143,24 @@ fn topkJob(c: Call, at: usize) !ops.topk.Job {
+     return .{ .s = sc.ptr, .ss = sc.stride[0], .cand = tp(cand), .cs = stride0(cand), .out = out.ptr, .os = out.stride[0], .cnt = tp(try c.tensor(at + 3)), .nk = @intCast(try c.int(at + 4)), .k = @intCast(try c.int(at + 5)), .mode = @intCast(try c.int(at + 6)), .ept = @intCast(try c.int(at + 7)) };
+ }
+ 
++// tf_dsv41_glp_v1.fold: the spec-3 projection over the four streams, at the mean over copies; optional DSpark tap
++pub fn glpFold(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "dirs", "alpha", "tap", "tap_stride", "layer", "rows", "hidden" } };
++    const x = try c.tensor(0);
++    if (x.dtype != .bf16) return error.WrongArgument;
++    try o.glpFold(x.ptr, try c.ptr(1), try c.ptr(2), try c.ptrOrNull(3), try c.int(4), @intCast(try c.int(5)), @intCast(try c.int(6)), @intCast(try c.int(7)));
++    return true;
++}
++
++// tf_dsv41_glp_v1.rows: the same projection on one row-major bf16 buffer, a layer's attention writer
++pub fn glpRows(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "dirs", "alpha", "layer", "rows", "hidden" } };
++    const x = try c.tensor(0);
++    if (x.dtype != .bf16) return error.WrongArgument;
++    try o.glpRows(x.ptr, try c.ptr(1), try c.ptr(2), @intCast(try c.int(3)), @intCast(try c.int(4)), @intCast(try c.int(5)));
++    return true;
++}
++
+ // tf_dsv41_mhc_cuda_v1.run (mhc_cuda.cpp / dsv41_mhc_run_cuda)
+ pub fn mhcRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "post", "comb", "pre", "fn", "base", "scale", "part", "c", "tap", "nw", "out", "opre", "opost", "ocomb", "cnt", "R", "mode", "eps", "hc_eps", "post_alpha", "iters", "spin", "defer" } };
+diff --git a/zig/src/families/deepseek_v41/review_session_test.zig b/zig/src/families/deepseek_v41/review_session_test.zig
+index b53a7d9e..75466f99 100644
+--- a/zig/src/families/deepseek_v41/review_session_test.zig
++++ b/zig/src/families/deepseek_v41/review_session_test.zig
+@@ -92,7 +92,7 @@ test "Completion ownership: disk compatibility distinguishes checkpoint layers s
+     var reference: [32]u8 = undefined;
+     for (std.enums.values(Kind)) |kind| {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        identity.bind(&h, @splat(if (kind == .checkpoint) 2 else 1), if (kind == .layers) &.{ 0, 1 } else &.{0}, &.{.{ .role = "s.L0.swa.s", .len = if (kind == .schema) 16 else 8 }}, if (kind == .semantics) "replay" else "full");
++        identity.bind(&h, @splat(if (kind == .checkpoint) 2 else 1), if (kind == .layers) &.{ 0, 1 } else &.{0}, &.{.{ .role = "s.L0.swa.s", .len = if (kind == .schema) 16 else 8 }}, if (kind == .semantics) "replay" else "full", null);
+         var value: [32]u8 = undefined;
+         h.final(&value);
+         if (kind == .base) reference = value else try t.expect(!std.mem.eql(u8, &reference, &value));
+@@ -144,3 +144,32 @@ test "Completion ownership: config identity ignores inactive list storage and bi
+     b.eps *= 2;
+     try t.expect(!std.mem.eql(u8, &first, &identity.semantics(b)));
+ }
++
++test "GLP: a steered session identity differs from an unsteered one, and two vectors never share one" {
++    const identity = @import("session_identity.zig");
++    const steer = @import("steer.zig");
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dir = try a.alloc(f32, 4);
++    @memset(dir, 0);
++    dir[0] = 1;
++    const layers = [_]steer.Layer{.{ .id = 1, .dir = dir }};
++    const one = try steer.init(a, .{ .alpha = 1.0, .hidden = 4, .layers_total = 40, .layers = &layers, .file_sha256 = @splat(1), .tensor_sha256 = @splat(2) });
++    const same = try steer.init(a, .{ .alpha = 1.0, .hidden = 4, .layers_total = 40, .layers = &layers, .file_sha256 = @splat(1), .tensor_sha256 = @splat(2) });
++    const other = try steer.init(a, .{ .alpha = 0.5, .hidden = 4, .layers_total = 40, .layers = &layers, .file_sha256 = @splat(3), .tensor_sha256 = @splat(4) });
++    const digest = struct {
++        fn of(plan: ?*const steer.Plan) [32]u8 {
++            var h = std.crypto.hash.sha2.Sha256.init(.{});
++            identity.bind(&h, @splat(1), &.{0}, &.{}, "full", plan);
++            var out: [32]u8 = undefined;
++            h.final(&out);
++            return out;
++        }
++    }.of;
++    const none = digest(null);
++    const steered = digest(one);
++    try t.expect(!std.mem.eql(u8, &none, &steered));
++    try t.expectEqualSlices(u8, &steered, &digest(same));
++    try t.expect(!std.mem.eql(u8, &steered, &digest(other)));
++}
+diff --git a/zig/src/families/deepseek_v41/serve_cli.zig b/zig/src/families/deepseek_v41/serve_cli.zig
+index ced9b0d2..79097047 100644
+--- a/zig/src/families/deepseek_v41/serve_cli.zig
++++ b/zig/src/families/deepseek_v41/serve_cli.zig
+@@ -78,7 +78,7 @@ pub fn generate(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []
+     defer arena.deinit();
+     const a = arena.allocator();
+     const text = try std.Io.Dir.cwd().readFileAlloc(io, trace, a, .limited(1 << 30));
+-    const s = try se.Served.open(gpa, io, pack, assets, try drafts(), null, null);
++    const s = try se.Served.open(gpa, io, pack, assets, try drafts(), null, null, null);
+     defer se.Served.close(s);
+     @import("model_supervisor.zig").installStopSignals();
+     const eng = s.engine();
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 53cdc755..be6e57f7 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -70,7 +70,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+         problem.* = model.asset_names.unset;
+         return null;
+     };
+-    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib) catch |e| {
++    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, o.glp) catch |e| {
+         problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
+         return null;
+     };
+@@ -100,12 +100,12 @@ pub const Served = struct {
+     lookup: ?*lookup.Planner = null,
+ 
+     /// Rank 0's engine over a loaded model (`drafts`: DSpark's pass, else serial windows through the same lanes).
+-    pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64) !*Served {
+-        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
++    pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, glp: ?api.glp.Glp) !*Served {
++        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null, glp);
+     }
+ 
+-    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound) !*Served {
+-        const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound });
++    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound, glp: ?api.glp.Glp) !*Served {
++        const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound, .glp = glp });
+         errdefer m.close();
+         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
+         const s = try gpa.create(Served);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index a4cd67e0..7124dda1 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -94,6 +94,12 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
++    // GLP steering refuses a piecewise prefill exchange by name: the attention partials are sent before the
++    // companion writer's projection could run (and the site pieces would outrun the post-fold projection).
++    if (f.opts.steer != null and f.opts.pf_overlap > 0) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_OVERLAP={d} is not supported with GLP steering (--glp): a piecewise exchange outruns the companion writer's projection", .{f.opts.pf_overlap});
++        return error.UnsupportedGlpOverlap;
++    }
+     f.opts.gm_gu2 = try gmGu2(&env);
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+index 703f7e7e..1475fe54 100644
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -7,7 +7,7 @@ fn bytes(h: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
+     h.update(&len);
+     h.update(value);
+ }
+-pub fn bind(h: *std.crypto.hash.sha2.Sha256, checkpoint: [32]u8, layers: []const u32, pieces: []const Piece, semantic_bytes: []const u8) void {
++pub fn bind(h: *std.crypto.hash.sha2.Sha256, checkpoint: [32]u8, layers: []const u32, pieces: []const Piece, semantic_bytes: []const u8, steer: ?*const @import("steer.zig").Plan) void {
+     h.update("TF-DSV41-CUDA-SESSION-v2-fp8-584-132");
+     h.update(&checkpoint);
+     bytes(h, std.mem.sliceAsBytes(layers));
+@@ -19,6 +19,14 @@ pub fn bind(h: *std.crypto.hash.sha2.Sha256, checkpoint: [32]u8, layers: []const
+         std.mem.writeInt(u64, shape[8..16], p.stride, .little);
+         h.update(&shape);
+     }
++    // A steered state is another state: the vector's file and tensor digests and its strength join the identity,
++    // so a steered snapshot is never restored unsteered and two vectors never share one.
++    if (steer) |p| {
++        h.update("TF-DSV41-GLP-v3");
++        h.update(&p.file_sha256);
++        h.update(&p.tensor_sha256);
++        h.update(std.mem.asBytes(&p.alpha));
++    }
+ }
+ 
+ fn hashValue(h: *std.crypto.hash.sha2.Sha256, item: anytype) void {
+diff --git a/zig/src/families/deepseek_v41/session_slots_cli.zig b/zig/src/families/deepseek_v41/session_slots_cli.zig
+index f9ef3d29..b4df238c 100644
+--- a/zig/src/families/deepseek_v41/session_slots_cli.zig
++++ b/zig/src/families/deepseek_v41/session_slots_cli.zig
+@@ -71,7 +71,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
+     const msg: usize = @intCast(try envInt("TF_DSV41_SESSION_SLOTS_MSG", 48));
+     var rng = std.Random.DefaultPrng.init(try envInt("TF_DSV41_SESSION_SLOTS_SEED", 4141));
+     const drafts = try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", false);
+-    const s = try se.Served.open(gpa, io, pack, assets, drafts, null, null);
++    const s = try se.Served.open(gpa, io, pack, assets, drafts, null, null, null);
+     defer se.Served.close(s);
+     const eng = s.engine();
+     const ss = s.m.sessions;
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index ad900117..f6d907e6 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -182,8 +182,10 @@ pub const Sessions = struct {
+             h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page }));
+             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
+             const identity = @import("session_identity.zig");
+-            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks });
+-            identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
++            var opts = f.opts;
++            opts.steer = null; // the GLP identity joins below by digest, not by the plan's rows
++            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks });
++            identity.bind(&h, checkpoint, layers, s.pieces, &semantics, f.opts.steer);
+             var full: [32]u8 = undefined;
+             h.final(&full);
+             // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_cli.zig b/zig/src/families/deepseek_v41/slot_drafts_cli.zig
+index 38986ad5..a3634c7e 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_cli.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_cli.zig
+@@ -100,7 +100,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
+     }
+     const n = lines.items.len;
+     if (n == 0 or n > 16) return error.BadTrace;
+-    const s = try se.Served.open(gpa, io, pack, assets, true, null, null);
++    const s = try se.Served.open(gpa, io, pack, assets, true, null, null, null);
+     defer se.Served.close(s);
+     if (s.m.slot_pass == null) return error.SlotDraftsOff; // TF_DSV41_SLOTS > 1 and TF_DSV41_SLOT_DRAFTS=1
+     const eng = s.engine();
+diff --git a/zig/src/families/deepseek_v41/slots_cli.zig b/zig/src/families/deepseek_v41/slots_cli.zig
+index 0eedfc43..d5efcef1 100644
+--- a/zig/src/families/deepseek_v41/slots_cli.zig
++++ b/zig/src/families/deepseek_v41/slots_cli.zig
+@@ -69,7 +69,7 @@ pub fn main(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []cons
+     const n = lines.items.len;
+     if (n == 0 or n > 16) return error.BadTrace;
+     const drafts = try @import("sys").environment.read(bool, "TF_DSV41_DRAFTS", false);
+-    const s = try se.Served.open(gpa, io, pack, assets, drafts, null, null);
++    const s = try se.Served.open(gpa, io, pack, assets, drafts, null, null, null);
+     defer se.Served.close(s);
+     const eng = s.engine();
+     const eos = s.m.cfg.eos;
+diff --git a/zig/src/families/deepseek_v41/steer.zig b/zig/src/families/deepseek_v41/steer.zig
+new file mode 100644
+index 00000000..5d016b72
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/steer.zig
+@@ -0,0 +1,139 @@
++//! The GLP projection a DeepSeek V4.1 serve applies: one direction per layer, at the fold that consumes
++//! that layer's FFN write and at that layer's attention writer. Weightless: nothing is baked into weights.
++
++const std = @import("std");
++
++/// One layer's direction, as the reader handed it over: the layer id and a unit vector.
++pub const Layer = struct { id: u32, dir: []const f32 };
++
++/// What the plan is built from: the vector's directions and the model they steer.
++pub const Source = struct {
++    alpha: f32,
++    hidden: u32,
++    layers_total: u32,
++    layers: []const Layer,
++    /// The vector file's SHA-256 and its tensor digest: the identity a steered cache is kept under.
++    file_sha256: [32]u8 = @splat(0),
++    tensor_sha256: [32]u8 = @splat(0),
++};
++
++/// The vector in force: one row per layer id, the strength, and which layers it covers.
++pub const Plan = struct {
++    alpha: f32,
++    hidden: u32,
++    layers_total: u32,
++    /// `layers_total` rows of `hidden`: a covered layer's direction, zeroes elsewhere.
++    rows: []f32,
++    /// Whether a layer id is steered; index 0 is always false.
++    covered: []bool,
++    /// The vector's own digests, so a steered session or snapshot is never restored unsteered.
++    file_sha256: [32]u8,
++    tensor_sha256: [32]u8,
++
++    /// Whether the vector steers `layer`.
++    pub fn steers(p: *const Plan, layer: u32) bool {
++        return layer < p.covered.len and p.covered[layer];
++    }
++
++    /// The direction a layer's sites apply; null when the vector does not cover the layer.
++    pub fn row(p: *const Plan, layer: u32) ?[]const f32 {
++        if (!p.steers(layer)) return null;
++        const at = @as(usize, layer) * p.hidden;
++        return p.rows[at..][0..p.hidden];
++    }
++};
++
++/// The fold site's direction: the fold at the top of layer L consumes layer L-1's FFN write.
++pub fn foldDirection(layer: u32) ?u32 {
++    return if (layer == 0) null else layer - 1;
++}
++
++/// Build the plan, or refuse a vector the model cannot take; the caller owns it.
++pub fn init(a: std.mem.Allocator, src: Source) !*Plan {
++    if (src.hidden == 0 or src.layers_total == 0 or src.layers.len == 0) return error.BadSteerShape;
++    if (!std.math.isFinite(src.alpha) or src.alpha <= 0) return error.BadSteerAlpha;
++    const plan = try a.create(Plan);
++    errdefer a.destroy(plan);
++    const rows = try a.alloc(f32, @as(usize, src.layers_total) * src.hidden);
++    errdefer a.free(rows);
++    @memset(rows, 0);
++    const covered = try a.alloc(bool, src.layers_total);
++    errdefer a.free(covered);
++    @memset(covered, false);
++    for (src.layers) |l| {
++        // The blocks run 0 to layers_total - 1, and the format carries no direction for layer 0.
++        if (l.id == 0 or l.id >= src.layers_total) return error.BadSteerLayer;
++        if (covered[l.id]) return error.BadSteerLayer;
++        if (l.dir.len != src.hidden) return error.BadSteerWidth;
++        var sum: f64 = 0;
++        for (l.dir) |v| {
++            if (!std.math.isFinite(v)) return error.BadSteerDirection;
++            sum += @as(f64, v) * @as(f64, v);
++        }
++        if (@abs(@sqrt(sum) - 1.0) > 1e-3) return error.BadSteerDirection;
++        @memcpy(rows[@as(usize, l.id) * src.hidden ..][0..src.hidden], l.dir);
++        covered[l.id] = true;
++    }
++    plan.* = .{ .alpha = src.alpha, .hidden = src.hidden, .layers_total = src.layers_total, .rows = rows, .covered = covered, .file_sha256 = src.file_sha256, .tensor_sha256 = src.tensor_sha256 };
++    return plan;
++}
++
++pub fn deinit(a: std.mem.Allocator, p: *Plan) void {
++    a.free(p.rows);
++    a.free(p.covered);
++    a.destroy(p);
++}
++
++/// A unit direction along one axis, for the tests below.
++fn unitDir(a: std.mem.Allocator, width: usize, axis: usize) ![]f32 {
++    const dir = try a.alloc(f32, width);
++    @memset(dir, 0);
++    dir[axis] = 1;
++    return dir;
++}
++
++test "a covered layer steers and an uncovered one does not" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dir = try unitDir(a, 8, 0);
++    const layers = [_]Layer{.{ .id = 5, .dir = dir }};
++    const p = try init(a, .{ .alpha = 1.0, .hidden = 8, .layers_total = 40, .layers = &layers });
++    try std.testing.expect(p.steers(5));
++    try std.testing.expect(!p.steers(4));
++    try std.testing.expect(!p.steers(0));
++    try std.testing.expect(!p.steers(40));
++    try std.testing.expectEqualSlices(f32, dir, p.row(5).?);
++    try std.testing.expect(p.row(4) == null);
++    // An uncovered row is zeroes, so a site that ran anyway would be a no-op.
++    for (p.row(4) orelse p.rows[4 * 8 ..][0..8]) |v| try std.testing.expectEqual(@as(f32, 0), v);
++}
++
++test "the fold at layer L takes direction L-1" {
++    try std.testing.expectEqual(@as(?u32, null), foldDirection(0));
++    try std.testing.expectEqual(@as(?u32, 4), foldDirection(5));
++    try std.testing.expectEqual(@as(?u32, 39), foldDirection(40));
++}
++
++test "layer zero, an out-of-range layer and a duplicate are refused" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dir = try unitDir(a, 8, 0);
++    try std.testing.expectError(error.BadSteerLayer, init(a, .{ .alpha = 1.0, .hidden = 8, .layers_total = 40, .layers = &.{.{ .id = 0, .dir = dir }} }));
++    try std.testing.expectError(error.BadSteerLayer, init(a, .{ .alpha = 1.0, .hidden = 8, .layers_total = 40, .layers = &.{.{ .id = 40, .dir = dir }} }));
++    try std.testing.expectError(error.BadSteerLayer, init(a, .{ .alpha = 1.0, .hidden = 8, .layers_total = 40, .layers = &.{ .{ .id = 5, .dir = dir }, .{ .id = 5, .dir = dir } } }));
++}
++
++test "a wrong width, a non-unit direction and a strength that is not usable are refused" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dir = try unitDir(a, 8, 0);
++    try std.testing.expectError(error.BadSteerWidth, init(a, .{ .alpha = 1.0, .hidden = 4, .layers_total = 40, .layers = &.{.{ .id = 5, .dir = dir }} }));
++    const half = try a.alloc(f32, 8);
++    @memset(half, 0.25);
++    try std.testing.expectError(error.BadSteerDirection, init(a, .{ .alpha = 1.0, .hidden = 8, .layers_total = 40, .layers = &.{.{ .id = 5, .dir = half }} }));
++    try std.testing.expectError(error.BadSteerAlpha, init(a, .{ .alpha = 0, .hidden = 8, .layers_total = 40, .layers = &.{.{ .id = 5, .dir = dir }} }));
++    try std.testing.expectError(error.BadSteerShape, init(a, .{ .alpha = 1.0, .hidden = 8, .layers_total = 40, .layers = &.{} }));
++}
+diff --git a/zig/src/server/glp_startup.zig b/zig/src/server/glp_startup.zig
+index 4c2c6ea3..0abcef2e 100644
+--- a/zig/src/server/glp_startup.zig
++++ b/zig/src/server/glp_startup.zig
+@@ -8,8 +8,8 @@ const log = @import("log.zig");
+ const cfg = @import("checkpoint_config");
+ const cli_flag = @import("cli_flag.zig");
+ 
+-/// Whether this platform's engine steers: only the Metal engine is built with steering.
+-pub const steers = builtin.os.tag == .macos;
++/// Whether this platform's engine steers: Metal on macOS, CUDA on Linux for DeepSeek V4.1.
++pub const steers = builtin.os.tag == .macos or builtin.os.tag == .linux;
+ 
+ /// The flags the control vector adds to the server's own; a platform without steering refuses them by name.
+ pub const flags = [_]cli_flag.Flag{
+@@ -20,6 +20,9 @@ pub const flags = [_]cli_flag.Flag{
+ /// The model type of the family that takes a control vector: Qwen3.8-27B.
+ const steer_type = "qwen3_5";
+ 
++/// The model type of the CUDA family that takes a project vector at the fold site: DeepSeek V4.1.
++const steer_dsv41 = "deepseek_v41";
++
+ /// The hidden size of that family: Qwen3.8-27B is 5120 wide.
+ const steer_hidden: usize = 5120;
+ 
+@@ -133,7 +136,16 @@ pub fn refusal(a: std.mem.Allocator, dir: []const u8, model_type: []const u8, ba
+             if (l.id >= layers) return try std.fmt.allocPrint(a, "--glp: the vector steers layer {d} of a model with {d} layers: its deepest layer is {d}", .{ l.id, layers, layers - 1 });
+         }
+     }
+-    if (!std.mem.eql(u8, model_type, steer_type)) return try std.fmt.allocPrint(a, "--glp: {s} checkpoints are not steered: only Qwen3.8-27B takes a control vector", .{model_type});
++    if (!std.mem.eql(u8, model_type, steer_type)) {
++        if (std.mem.eql(u8, model_type, steer_dsv41)) {
++            // The CUDA engine applies spec-3 project vectors at the fold site; an additive vector has none.
++            if (vector.mode != .project) return "--glp: DeepSeek-V4.1 takes a project vector (spec 3); an additive vector has no site in this engine";
++            if (!std.mem.eql(u8, vector.hook_point, glp.project_site)) return try std.fmt.allocPrint(a, "--glp: this engine applies at {s}, not at {s}", .{ glp.project_site, vector.hook_point });
++            if (!cuda(backend)) return try std.fmt.allocPrint(a, "--glp: only the CUDA engine steers DeepSeek-V4.1: this server runs the {s} engine", .{backendName(backend)});
++            return null;
++        }
++        return try std.fmt.allocPrint(a, "--glp: {s} checkpoints are not steered: only Qwen3.8-27B and DeepSeek-V4.1 take a control vector", .{model_type});
++    }
+     if (model.hidden) |hidden| if (hidden != steer_hidden) return "--glp: this checkpoint is not Qwen3.8-27B: only the 5120-wide one takes a control vector";
+     if (!metal(backend)) return try std.fmt.allocPrint(a, "--glp: only the Metal engine steers: this server runs the {s} engine", .{backendName(backend)});
+     return null;
+@@ -186,12 +198,18 @@ fn isGemma(model_type: []const u8) bool {
+     return std.mem.startsWith(u8, model_type, "gemma");
+ }
+ 
+-/// The backend that steers: the Metal engine; the CUDA engines carry no control vector.
++/// The backend that steers on Metal: the Metal engine; the CUDA engines carry no additive control vector.
+ fn metal(backend: []const u8) bool {
+-    if (!steers) return false;
++    if (builtin.os.tag != .macos) return false;
+     return std.mem.eql(u8, backend, "auto") or std.mem.eql(u8, backend, "mlx");
+ }
+ 
++/// The backend that steers DeepSeek V4.1: the CUDA engine, built on Linux.
++fn cuda(backend: []const u8) bool {
++    if (builtin.os.tag != .linux) return false;
++    return std.mem.eql(u8, backend, "auto") or std.mem.eql(u8, backend, "cuda");
++}
++
+ /// The engine a backend names, as the operator reads it.
+ fn backendName(backend: []const u8) []const u8 {
+     if (std.mem.eql(u8, backend, "auto")) return if (builtin.os.tag == .macos) "Metal" else "CUDA";
+@@ -212,8 +230,10 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
+     const vector = v.vector orelse return;
+     const sha = std.fmt.bytesToHex(vector.sha256, .lower);
+     const file_sha = std.fmt.bytesToHex(vector.file_sha256, .lower);
+-    log.line("glp on: replies are steered by the control vector in \"{f}\" (file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
++    log.line("glp on: replies are steered by the control vector in \"{f}\" ({s} at {s}; file sha256: {s}; alpha: {d:.2}; layers: {d} ({s}); base: {s}; tensor digest: {s})", .{
+         std.zig.fmtString(v.path orelse ""),
++        @tagName(vector.mode),
++        vector.hook_point,
+         file_sha[0..],
+         alphaOf(v),
+         vector.layers.len,
+@@ -221,7 +241,7 @@ pub fn report(a: std.mem.Allocator, v: Vec) void {
+         base(a, vector),
+         fmt(a, "{s} ({s})", .{ sha[0..12], if (vector.claims_digest) "verified" else "the file claims none" }),
+     });
+-    if (vector.transferred) log.line("warning: this vector was derived at {f}, not at {f}: it is applied at the residual stream", .{ std.zig.fmtString(vector.derived_at), std.zig.fmtString(vector.hook_point) });
++    if (vector.transferred) log.line("warning: this vector was derived at {f}, not at {f}: it is applied at {s}", .{ std.zig.fmtString(vector.derived_at), std.zig.fmtString(vector.hook_point), vector.hook_point });
+ }
+ 
+ /// The checkpoint the vector was derived from, with its revision when it names one; the file's own words, escaped.
