@@ -54,13 +54,13 @@ p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
 a = p.parse_args()
 
+# Only this repository's reviewed copy of the reference code is imported, never Python from the checkpoint
+# directory (a model download must not be able to run code in the sidecar). _model_inf stays the checkpoint's
+# inference/ path for data files (config) only.
 _repo_inf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
 _model_inf = os.path.join(a.model, "inference")
-# Prefer the recipe's image_processor (carries EXIF orientation handling) while allowing checkpoint-local vision.py.
 sys.path.insert(0, _repo_inf)
 import image_processor as ip  # noqa: E402
-if os.path.isdir(_model_inf) and os.path.abspath(_model_inf) != os.path.abspath(_repo_inf):
-    sys.path.insert(0, _model_inf)
 import vision as _vision  # noqa: E402
 from vision import Aligner, ViT  # noqa: E402
 print(f"[vision_encoder] image_processor={ip.__file__} vision={_vision.__file__}", flush=True)
@@ -119,7 +119,12 @@ def load():
         with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
             for k in want:
                 if idx[k] == f:
-                    sd[k] = h.get_tensor(k)
+                    # Read the mapped pages on the CPU before the GPU copy. Copying straight from pages of
+                    # the mmap'd shard the process never touched ran at ~0.2 MB/s on a Spark (ext4 on USB):
+                    # 12 min to load 0.9 GiB. clone() is as fast but keeps ~0.7 GiB of anonymous memory.
+                    t = h.get_tensor(k)
+                    t.view(torch.uint8).max()
+                    sd[k] = t
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device("cuda")  # as generate.py: the RoPE tables (get_vision_cos_sin) are made on it
     vit, aligner = ViT(args), Aligner(args)
@@ -155,6 +160,8 @@ def fetch(record, max_bytes=None, kind="image"):
     limit = a.max_bytes if max_bytes is None else max_bytes
     url = record.get("url")
     if isinstance(url, str) and url.startswith(("http://", "https://")):
+        if os.environ.get("VISION_ALLOW_URLS", "0") != "1":
+            raise MediaError("%s URLs are off on this server; send the %s as a data: URL" % (kind, kind))
         from urllib.parse import urlsplit
         from urllib.request import HTTPRedirectHandler, Request, build_opener
 
