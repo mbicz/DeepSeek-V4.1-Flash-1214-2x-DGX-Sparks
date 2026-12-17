@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fork (`mbicz/glp-1214`, from `f740dc9d`): `zig/patches-upstream/0075` GLP project mode (`--glp`, `--glp-alpha`;
+  `GLP_VECTOR` / `GLP_SHA256` / `GLP_ALPHA` in `scripts/config.sh`, fail closed on the digest). Keeps `0074` (vision) with a
+  hardened sidecar: only the repo's own `tools/vision/inference/` is imported, and `http(s)` media URLs are off
+  unless `VISION_ALLOW_URLS=1`. Drops the unattended `scripts/opt_loop*.sh` agent loops.
+  `--pull=never` on every `docker run`; `prepare.sh` no longer pulls the base image or rebuilds an image that
+  is present. Measured on 2x GB10 at a 1M pool with Mia's floors: GLP refused 15/32 vs 32/32 unsteered, benign 0/32
+  both, decode 28.3 vs 29.9 tok/s, 390K-token needle pass on both (README, GLP steering).
+
 - `zig/patches-upstream/0074` + `tools/vision/` (`VISION=1`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=40000`, `POOL_TOKENS=2097152`):
   adds full vision (up to **50 images/request**) and **video (`video_url`)** support to CUDA `dsv41-serve`. Four zero-spill CUDA
   kernels (`dsv41_vision_fill`, `dsv41_image_keep`, `dsv41_image_split`, `dsv41_image_merge`) wire TensorFold's `forward_hooks.Vision`
