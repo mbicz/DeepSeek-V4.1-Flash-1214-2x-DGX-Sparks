@@ -42,8 +42,10 @@ log "Link: this node $HEAD_ADDR ($HEAD_DEV, RoCE $HEAD_HCAS) <-> $(worker_host 1
 # ---------------------------------------------------------------- 2. engine image
 hash=$(image_hash)
 built=$(docker image inspect -f '{{index .Config.Labels "tf.hash"}}' "$IMAGE" 2>/dev/null || true)
-if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
-  docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 || { log "Pulling $BASE_IMAGE"; docker pull "$BASE_IMAGE" >/dev/null; }
+# An image that is already present is used as pinned: it is rebuilt only with --rebuild, never because the
+# patches' hash moved (an IMAGE=sha256:... pin built elsewhere carries its own tf.hash label).
+if [[ $REBUILD -eq 1 ]] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 || die "base image $BASE_IMAGE is not present here: load a reviewed copy first (prepare.sh never pulls)"
   log "Building $IMAGE from $TF_REPO @ ${TF_REF:0:12} (Zig $ZIG_VERSION, sm_121)"
   ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
   trap 'rm -rf -- "$ctx"' EXIT
@@ -62,7 +64,8 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
     "$ctx"
   rm -rf -- "$ctx"; trap - EXIT
 else
-  log "Image $IMAGE already built (hash $hash; --rebuild forces it)"
+  [[ "$built" == "$hash" ]] || warn "Image $IMAGE carries tf.hash ${built:-none}, not this checkout's $hash: using it as pinned (--rebuild rebuilds)"
+  log "Image $IMAGE already present (--rebuild forces a build)"
 fi
 
 ident=$(image_ident "$IMAGE")
@@ -130,7 +133,7 @@ if [[ $have_r0 -eq 0 || $have_r1 -eq 0 ]]; then
   if [[ $have_r0 -eq 0 ]]; then
     mkdir -p "$HEAD_ENGRAM_DIR"
     log "Packing rank 0 Engram shards into $HEAD_ENGRAM_DIR (~94 GiB)"
-    docker run --rm --network none --user "$(id -u):$(id -g)" \
+    docker run --rm --pull=never --network none --user "$(id -u):$(id -g)" \
       -v "$HF_CACHE:/hf:ro" -v "$HEAD_ENGRAM_DIR:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack "/hf/$ESNAP_REL" /out --rank 0 --world 2
   fi
@@ -139,7 +142,7 @@ if [[ $have_r0 -eq 0 || $have_r1 -eq 0 ]]; then
     R1_STAGE="$CACHE_ROOT/engram-r1-stage"
     mkdir -p "$R1_STAGE"
     log "Packing rank 1 Engram shards (~94 GiB) and transferring to $(worker_host 1)"
-    docker run --rm --network none --user "$(id -u):$(id -g)" \
+    docker run --rm --pull=never --network none --user "$(id -u):$(id -g)" \
       -v "$HF_CACHE:/hf:ro" -v "$R1_STAGE:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack "/hf/$ESNAP_REL" /out --rank 1 --world 2
     W_ENGRAM_RESOLVED=$(worker 1 "mkdir -p $WORKER_ENGRAM_DIR && eval echo $WORKER_ENGRAM_DIR")
