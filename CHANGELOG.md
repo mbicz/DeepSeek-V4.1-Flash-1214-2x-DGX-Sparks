@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (fork `mbicz/glp-1214`)
+
+- Rebased onto Mia's v1.4.2 (`e3eaf5b8`). `zig/patches-upstream/0094` GLP project mode (`--glp`, `--glp-alpha`;
+  `GLP_VECTOR` / `GLP_SHA256` / `GLP_ALPHA` in `scripts/config.sh`, fail closed on the digest). Hardened vision
+  sidecar: only the repo's own `tools/vision/inference/` code is imported (the checkpoint's `inference/config.json`
+  is still read as data), `http(s)` media URLs are off unless `VISION_ALLOW_URLS=1`, `no-new-privileges`, and
+  `start.sh` fails at once when the sidecar exits. Drops the unattended `scripts/opt_loop*.sh` agent loops.
+  `--pull=never` on every `docker run`; `prepare.sh` no longer pulls the base image or rebuilds an image that is
+  present.
+
 ## 2026-12-16 (v1.4.2)
 
 - **Content-keyed image prompt caching & image-aware prefill pieces (`0088`, `0090`–`0093`, #189, #214, fixes #190, #168, #177):**
