@@ -180,11 +180,21 @@ LOOKUP_MIN="${LOOKUP_MIN:-4}"
 PREDICTION="${PREDICTION:-1}"
 PREDICTION_MAX="${PREDICTION_MAX:-65536}"
 VISION="${VISION:-1}"
+# The sidecar fetches http(s) image/video URLs only with VISION_ALLOW_URLS=1 (default: data URLs only, like the
+# engine's own --vision-urls default; its public-address check is open to DNS rebinding).
+VISION_ALLOW_URLS="${VISION_ALLOW_URLS:-0}"
+# GLP (patch 0075): GLP_VECTOR is a spec-3 project vector (GGUF) on the head Spark, GLP_SHA256 its expected
+# sha256 (required: start.sh refuses a vector that does not match), GLP_ALPHA the strength (> 0). Empty: unsteered.
+GLP_VECTOR="${GLP_VECTOR:-}"
+GLP_SHA256="${GLP_SHA256:-}"
+GLP_ALPHA="${GLP_ALPHA:-1.0}"
 VISION_PORT="${VISION_PORT:-18950}"
 VISION_ADDR="${VISION_ADDR:-127.0.0.1:$VISION_PORT}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
+# Seconds start.sh waits for the sidecar to listen (it loads the ViT onto the GPU first).
+VISION_WAIT_S="${VISION_WAIT_S:-60}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
 FLOOR_GIB="${FLOOR_GIB:-5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-4}"
