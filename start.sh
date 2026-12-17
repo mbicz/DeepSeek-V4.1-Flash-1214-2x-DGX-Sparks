@@ -37,6 +37,15 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
+GLP_MOUNT=()
+if [[ -n "$GLP_VECTOR" ]]; then
+  [[ -f "$GLP_VECTOR" ]] || die "GLP_VECTOR $GLP_VECTOR does not exist"
+  [[ "$GLP_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "GLP_VECTOR needs GLP_SHA256 (its expected sha256, 64 hex)"
+  _glp_sum=$(sha256sum "$GLP_VECTOR" | cut -d' ' -f1)
+  [[ "$_glp_sum" == "$GLP_SHA256" ]] || die "GLP_VECTOR sha256 is $_glp_sum, not GLP_SHA256 $GLP_SHA256"
+  GLP_MOUNT=(-v "$GLP_VECTOR:/glp/$(basename "$GLP_VECTOR"):ro")
+  SERVE+=(--glp "/glp/$(basename "$GLP_VECTOR")" --glp-alpha "$GLP_ALPHA")
+fi
 SERVE+=("$@")
 
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
@@ -153,7 +162,7 @@ MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
 ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
 envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
 
-RUN_ARGS="--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
+RUN_ARGS="--pull=never --init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
 [[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
 
 SECCOMP_LOCAL="$PWD/scripts/seccomp-io-uring.json"
@@ -197,19 +206,22 @@ if [[ "${VISION:-1}" == 1 ]]; then
   else
     docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
     log "Vision sidecar: $VISION_CONTAINER on 127.0.0.1:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
-    docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
-      -e VISION_PRELOAD=1 \
+    docker run -d --pull=never --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
+      --security-opt no-new-privileges \
+      -e VISION_PRELOAD=1 -e VISION_ALLOW_URLS="$VISION_ALLOW_URLS" \
       -v "$MODEL_DIR:/model:ro" \
       -v "$PWD/tools/vision:/vision:ro" \
       --entrypoint python3 \
       "$IMAGE" /vision/vision_encoder.py \
         --model /model --host 127.0.0.1 --port "$VISION_PORT" \
         --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 "$VISION_WAIT_S"); do
       ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
+      [[ "$(docker inspect -f '{{.State.Running}}' "$VISION_CONTAINER" 2>/dev/null)" == true ]] \
+        || die "vision sidecar exited before listening: $(docker logs --tail 20 "$VISION_CONTAINER" 2>&1)"
       sleep 1
     done
-    ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar failed to listen on 127.0.0.1:$VISION_PORT (check: docker logs $VISION_CONTAINER)"
+    ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN || die "vision sidecar not listening on 127.0.0.1:$VISION_PORT after ${VISION_WAIT_S} s (VISION_WAIT_S; check: docker logs $VISION_CONTAINER)"
   fi
 fi
 
@@ -243,6 +255,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
+here+=("${GLP_MOUNT[@]}")
 for x in "${ENGINE_ENV[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")

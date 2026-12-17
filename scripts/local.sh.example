@@ -13,11 +13,21 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # FLOOR_HARD_GIB=2.5
 # SERVE_DIP_GIB=2.0
 
-# Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
+# Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens; data URLs only).
 # VISION=1
+# VISION_ALLOW_URLS=0
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...
+
+# Head Sparks with less free memory than Mia's (e.g. one also running an API gateway): keep the floors above and
+# halve the pool. Measured on 2x GB10, 2026-12-16: 1M pool, worst serving point 2.95 GiB with GLP (hard floor 2.5).
+# POOL_TOKENS=1048576
+
+# GLP steering (patch 0075): a spec-3 project vector on this Spark and its required sha256. Empty: unsteered.
+# GLP_VECTOR=/srv/glp/glp.dsv41-flash-1214-GLP-40-L1-39.gguf
+# GLP_SHA256=b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113
+# GLP_ALPHA=1.0
