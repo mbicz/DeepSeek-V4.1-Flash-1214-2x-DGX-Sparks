@@ -96,7 +96,7 @@ ensure_nfs_volume() {
     die "$h's docker volume $NFS_VOLUME is ${have%% *} from ${have#* }, not :$NFS_PATH from $server: remove it there (docker volume rm $NFS_VOLUME) or set NFS_VOLUME / NFS_PATH / $(wvar NFS_SERVER "$i")"
   fi
 }
-worker_nfs() { local i=$1; shift; worker "$i" "docker run --rm --entrypoint '$1' -v '$NFS_VOLUME:/hf:ro' '$IMAGE' $(printf '%q ' "${@:2}")"; }
+worker_nfs() { local i=$1; shift; worker "$i" "docker run --rm --pull=never --entrypoint '$1' -v '$NFS_VOLUME:/hf:ro' '$IMAGE' $(printf '%q ' "${@:2}")"; }
 # Check the worker's actual file view, not just a successful mount or a prepared marker.
 # Also works with the documented PREPARE=0 / host-path NFS_VOLUME setup: do not create a volume here.
 worker_files_check() {

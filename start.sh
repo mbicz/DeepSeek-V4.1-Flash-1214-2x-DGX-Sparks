@@ -29,7 +29,7 @@ running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME
 vision_args=()
 vision_preflight() {
   local v host part
-  vision_args=(-e VISION_PRELOAD=1)
+  vision_args=(-e VISION_PRELOAD=1 -e "VISION_ALLOW_URLS=$VISION_ALLOW_URLS")
   [[ "$VISION" == 1 ]] || return 0
   [[ "$VISION_ON_WORKER" =~ ^[01]$ ]] || die "VISION_ON_WORKER must be 0 or 1"
   [[ "$VISION_WARMUP" =~ ^[01]$ ]] || die "VISION_WARMUP must be 0 or 1"
@@ -121,7 +121,7 @@ start_vision() {
       log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
       local wcmd
       wcmd='test -n "$HOME" && '
-      wcmd+="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
+      wcmd+="docker run -d --pull=never --security-opt no-new-privileges --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
       local a
       for a in "${vision_args[@]}"; do wcmd+=" $(printf '%q' "$a")"; done
       wcmd+=" -v $(printf '%q' "$WORKER_MODEL_DIR"):/model:ro -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\""
@@ -132,6 +132,8 @@ start_vision() {
       worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
       for _ in $(seq 1 "$VISION_WAIT"); do
         vision_ready "$VISION_ADDR" && break
+        [[ "$(worker 1 "docker inspect -f '{{.State.Running}}' $(printf '%q' "$VISION_CONTAINER")" 2>/dev/null)" == true ]] \
+          || die "vision sidecar exited before listening on $(worker_host 1) (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
         sleep 1
       done
       vision_ready "$VISION_ADDR" \
@@ -144,7 +146,7 @@ start_vision() {
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       [[ "$MODE" == vision ]] || worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
       log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
-      docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
+      docker run -d --pull=never --security-opt no-new-privileges --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
         "${vision_args[@]}" \
         -v "$MODEL_DIR:/model:ro" \
         -v "$PWD/tools/vision:/vision:ro" \
@@ -156,6 +158,8 @@ start_vision() {
           --cache-mib "$VISION_EMBED_CACHE_MIB" >/dev/null
       for _ in $(seq 1 "$VISION_WAIT"); do
         vision_ready "$VISION_ADDR" && break
+        [[ "$(docker inspect -f '{{.State.Running}}' "$VISION_CONTAINER" 2>/dev/null)" == true ]] \
+          || die "vision sidecar exited before listening: $(docker logs --tail 20 "$VISION_CONTAINER" 2>&1)"
         sleep 1
       done
       vision_ready "$VISION_ADDR" || die "vision sidecar failed health check at $VISION_ADDR (check: docker logs $VISION_CONTAINER)"
@@ -225,6 +229,15 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
 [[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
+GLP_MOUNT=()
+if [[ -n "$GLP_VECTOR" ]]; then
+  [[ -f "$GLP_VECTOR" ]] || die "GLP_VECTOR $GLP_VECTOR does not exist"
+  [[ "$GLP_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "GLP_VECTOR needs GLP_SHA256 (its expected sha256, 64 hex)"
+  _glp_sum=$(sha256sum "$GLP_VECTOR" | cut -d' ' -f1)
+  [[ "$_glp_sum" == "$GLP_SHA256" ]] || die "GLP_VECTOR sha256 is $_glp_sum, not GLP_SHA256 $GLP_SHA256"
+  GLP_MOUNT=(-v "$GLP_VECTOR:/glp/$(basename "$GLP_VECTOR"):ro")
+  SERVE+=(--glp "/glp/$(basename "$GLP_VECTOR")" --glp-alpha "$GLP_ALPHA")
+fi
 SERVE+=("$@")
 
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
@@ -465,7 +478,7 @@ MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
 ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
 envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
 
-RUN_ARGS="--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
+RUN_ARGS="--pull=never --init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
 [[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
 
 SECCOMP_LOCAL="$PWD/scripts/seccomp-io-uring.json"
@@ -656,6 +669,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
+here+=("${GLP_MOUNT[@]}")
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
   here+=(-v "$ATTIC_SOCK_DIR:/run/spark-attic" -v "$SPARK_ATTIC_KEY_FILE:/etc/spark-attic/key:ro")
