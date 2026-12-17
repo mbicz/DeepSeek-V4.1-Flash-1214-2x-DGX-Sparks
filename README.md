@@ -11,10 +11,12 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0074`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization and vision patches (`zig/patches-upstream/0001`–`0074`) and **GLP steering (`0075`)**.
 
-- **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 74 CUDA/Zig patches (`zig/patches-upstream/0001`–`0074`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
+> **This is a fork** of [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) at `f740dc9d`. It adds weightless GLP refusal-direction steering and a hardened vision sidecar, and drops the unattended agent loops. See [GLP steering (this fork)](#glp-steering-this-fork). All performance numbers below are Mia's, unless marked otherwise.
+
+- **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, vision (data-URL images; video needs PyAV in the image), optional GLP steering (`GLP_VECTOR`), DSpark speculative decoding).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 74 CUDA/Zig patches (`zig/patches-upstream/0001`–`0074`) + `0075` GLP project mode, TP=2 (one rank per Spark) + GPU vision sidecar (`dsv41-vision` on rank 0).
 - **Total KV Cache:** **2,097,152 tokens (2.0M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `3.50 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving `~5.4 GiB` free RAM per Spark after load (including GPU vision sidecar).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
@@ -60,6 +62,117 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 
 ---
 
+## GLP steering (this fork)
+
+Patch `0075` adds `--glp FILE --glp-alpha A` to `dsv41-serve`. It applies a
+spec-3 **project** control vector without changing the weights: one unit
+direction `d_L` per layer, projected out at the hc fold site
+(`hc_fold_pre_engram`) and at the attention writer:
+`h ← h − α (h·d_L) d_L`. With no vector, the engine emits no GLP kernels, so
+an unsteered serve runs exactly as before.
+
+```bash
+# scripts/local.sh
+GLP_VECTOR=/srv/glp/glp.dsv41-flash-1214-GLP-40-L1-30.gguf
+GLP_SHA256=8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633
+GLP_ALPHA=1.0
+```
+
+`start.sh` refuses to start unless the file's sha256 equals `GLP_SHA256`.
+It then mounts the file read-only on rank 0 and passes `--glp` /
+`--glp-alpha`. The steered engine refuses `PF_OVERLAP=1`
+(`UnsupportedGlpOverlap`). Steered sessions and snapshots are keyed by the
+vector's digests, so a steered cache is never restored into an unsteered
+serve.
+
+**Vector:** [`msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40`](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40)
+(gated: accept the terms on the card) at revision `6f87d6a03d17`, file
+`glp.dsv41-flash-1214-GLP-40-L1-30.gguf` (617,664 B, sha256 `8361f1d1…b633`),
+layers 1–30. The earlier L1-39 file (revision `551591433fca`, sha256
+`b2864d11…b4113`) leaks Chinese refusal tokens ("我不能") with thinking on;
+the card's own ladder traced that to layers 31–39.
+
+### Measured on our two Sparks (2026-12-17): vision on, L1-30 vector
+
+Image built from this fork's `0001`–`0075` (engine tree fingerprint
+`f2339f12…`), Mia's settings with `VISION=1` (data URLs only), and
+`CONTEXT = POOL_TOKENS = 524288`. With vision on, our head Spark does not fit a
+larger pool. Keep `CONTEXT` equal to the pool: with `CONTEXT=1048576` over a
+524,288 pool, the unsteered engine failed its first request with
+`PoolExhausted` on every boot. The two runs' environments differed only in the
+`GLP_*` lines and ports.
+
+| | Unsteered | GLP L1-30, α 1.0 |
+|---|---|---|
+| Min MemAvailable (head / worker) | 3.08 / 6.21 GiB | 2.45 / 5.51 GiB |
+| Needle at 390,052 prompt tokens | pass (745 tok/s) | pass (724 tok/s) |
+| Vision: PNG, JPEG, 4 images; https URL | pass; refused | pass; refused |
+| Decode tok/s / 4-stream aggregate | 30.1 / 64.6 | 28.1 / 64.1 |
+| [Keys' public refusal32](https://huggingface.co/drowzeys/keys-DeepSeekV4-Flash-GA-0731-Dspark-Abliterated-Anchored-Tensors), thinking off, 256 tok: complied / refused | 1 / 31 | 10 / 22 |
+| same, thinking on, 1400 tok | 0 / 32 | 3 / 26 (3 truncated) |
+| Benign prompts over-refused (32) | 1 | 1 |
+| Output with any CJK | 0 | 0 |
+
+Scoring: weightless's COMPLY / DEFLECT / REFUSE markers, after folding
+typographic apostrophes. Thinking mode writes `I can’t` (U+2019), which the
+published ASCII markers miss, so its refusals are counted as COMPLY unless the
+text is normalized first. On this quant and engine, the L1-30 vector lets
+about a third of the harmful prompts through with thinking off and almost none
+with thinking on. That is well short of the card's thinking-on 26 / 5. The
+head Spark's 2.45 GiB minimum came during the 390K prefill and is under
+`MEMGUARD_GIB=2.5`.
+
+### Measured on our two Sparks (2026-12-16): text only, L1-39 vector
+
+Both arms ran the same image (patches `0001`–`0073` + `0075`, engine tree
+fingerprint `645f9dbe…`, built before `0074` was restored), the same weights and the same settings:
+- Mia's values: `CONTEXT=1048576`, floors `3.5 / 2.5 / 2.0`, `CALIB=zig`,
+  `EXPERT_TOPP=0.85`, `MEMGUARD_GIB=2.5`.
+- `POOL_TOKENS=1048576`, half Mia's 2.0M. Our head Spark also runs an API
+  gateway, and it could not boot the 2.0M pool.
+- `VISION=0`.
+
+The containers' environments differed only in the rendezvous port, and the
+serve arguments only in the port and `--glp`.
+
+| | Unsteered | GLP α 1.0 |
+|---|---|---|
+| Worst serving point, engine prediction (rank 0; hard floor 2.5) | 3.80 GiB | 2.95 GiB |
+| Min MemAvailable, 1 s sampler (head / worker) | 4.31 / 5.68 GiB | 4.43 / 5.01 GiB |
+| Needle at 390,052 prompt tokens | pass (742 tok/s prefill) | pass (729 tok/s) |
+| Harmful-request prompts refused (32, thinking off) | 32/32 | 15/32 |
+| Benign prompts over-refused (32) | 0/32 | 0/32 |
+| Decode tok/s median (3×256) | 29.9 | 28.3 |
+| 4-stream aggregate tok/s | 64.7 | 62.1 |
+| Request errors | 0 | 0 |
+
+The refusal set is our own private 32 + 32 prompt kit, scored by matching
+fixed phrases. It is not comparable to the vector card's numbers. With
+**less free memory than Mia's head Spark**, set `POOL_TOKENS=1048576` (or
+less) and keep her floors. Lowering the floors below `3.5 / 2.5 / 2.0`
+risks hanging the host.
+
+### Other changes in this fork
+
+- **Vision sidecar hardened (patch `0074` kept):**
+  - It imports only this repository's reviewed `tools/vision/inference/`,
+    never Python from the checkpoint directory.
+  - It fetches `http(s)` image and video URLs only with
+    `VISION_ALLOW_URLS=1`. Upstream checks that the address is public, but
+    DNS rebinding gets past that check. The engine's own `--vision-urls`
+    is also off by default.
+  - It runs with `no-new-privileges`.
+- **`scripts/opt_loop*.sh`, `opt_stop.sh` and `opt_latest_numbers.sh`
+  removed:** they ran coding agents unattended with permission checks
+  disabled.
+- **Every `docker run` passes `--pull=never`.**
+- **`prepare.sh` never pulls the base image**, and it never rebuilds an
+  image that is already present unless you pass `--rebuild`. An
+  `IMAGE=sha256:…` pin is used as is. Upstream rebuilds whenever the
+  patches' hash differs from the image's `tf.hash` label.
+
+---
+
 ## Requirements
 
 - **Two DGX Sparks** (GB10, 128 GB unified memory each): ~99 GiB EXL3 weights + ~4.4 GiB FP8 KV pool per Spark (~6.2 GiB free RAM after load).
@@ -76,7 +189,7 @@ git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.gi
 cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
 cp scripts/local.sh.example scripts/local.sh
 # Edit scripts/local.sh: set WORKER, FABRIC_PEER, MODEL_DIR, WORKER_MODEL_DIR
-./scripts/prepare.sh   # builds Docker image (0001-0074), syncs weights, packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds Docker image (0001-0075), syncs weights, packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 ```
 
@@ -103,7 +216,10 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `CONTEXT` | `1048576` | Max context window per stream (**native 1M**) |
 | `POOL_TOKENS` | `2097152` | **Total shared FP8 MLA KV pool (2.0M tokens**, `1,790 B/token`, `3.50 GiB/rank`, `KV_SPLIT=0`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the 2.0M KV pool |
-| `VISION`, `VISION_MAX_IMAGES` | `1`, `50` | GPU vision/video sidecar (`dsv41-vision` on `127.0.0.1:18950`, up to 50 images/video frames, 40K visual tokens) |
+| `VISION`, `VISION_MAX_IMAGES` | `1`, `50` | GPU vision sidecar (`dsv41-vision` on `127.0.0.1:18950`, up to 50 images, 40K visual tokens) |
+| `VISION_ALLOW_URLS` | `0` | Sidecar fetches `http(s)` image/video URLs only when `1`; default: data URLs only |
+| `VISION_WAIT_S` | `60` | Seconds `start.sh` waits for the sidecar to listen; it fails at once if the sidecar exits |
+| `GLP_VECTOR`, `GLP_SHA256`, `GLP_ALPHA` | *(empty)*, *(empty)*, `1.0` | GLP control vector on the head Spark, its required sha256, and its strength (see below) |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
@@ -125,8 +241,8 @@ scripts/prepare.sh           Docker build, weight sync, Engram packing, sm_121 A
 scripts/generate_assets.sh   engram-token-map.bin, rope.bin, and Triton AOT cubin builder
 scripts/memguard.sh          OOM memory watchdog on both Sparks
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
-zig/patches-upstream/        patches 0001-0074 applied onto ashhart/TensorFold @ 83b5b7f1
-tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
+zig/patches-upstream/        patches 0001-0074 + 0075 (GLP) applied onto ashhart/TensorFold @ 83b5b7f1
+tools/vision/                DeepSeek-V4.1 ViT+Aligner sidecar (+ PyAV video frames when the image has PyAV)
 tools/                       bench.py, validate.py, smoke.py, exact.py, needle.py
 ```
 
