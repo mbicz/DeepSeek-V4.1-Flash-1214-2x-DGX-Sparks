@@ -29,13 +29,14 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
-# Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
+# Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens; data URLs only).
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
 # VISION=1
 # VISION_ON_WORKER=0
 # VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
 # VISION_MALLOC_TUNING=0         # 1 passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
 # VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)
+# VISION_ALLOW_URLS=0
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
@@ -48,3 +49,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...
+
+# Head Sparks with less free memory than Mia's (e.g. one also running an API gateway): keep the floors above and
+# halve the pool. Measured on 2x GB10, 2026-12-16: 1M pool, worst serving point 2.95 GiB with GLP (hard floor 2.5).
+# POOL_TOKENS=1048576
+
+# GLP steering (patch 0094): a spec-3 project vector on this Spark and its required sha256. Empty: unsteered.
+# GLP_VECTOR=/srv/glp/glp.dsv41-flash-1214-GLP-40-L1-39.gguf
+# GLP_SHA256=b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113
+# GLP_ALPHA=1.0
