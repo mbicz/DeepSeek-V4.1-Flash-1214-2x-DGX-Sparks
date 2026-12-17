@@ -658,7 +658,7 @@ spill_fix_owner() {
     : > "$dir/$m" 2>/dev/null || { echo "spill folder $dir: cannot create $m as you: not touched" >&2; return 1; }
   fi
   why=$(spill_fix_target "$dir") || { echo "$why" >&2; return 1; }
-  docker run --rm --network none --read-only --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN \
+  docker run --rm --pull=never --network none --read-only --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN \
     --cap-add DAC_READ_SEARCH --user 0:0 -v "$dir:/spill" --entrypoint find "$img" \
     /spill -xdev -mindepth 1 -uid 0 \( -type f -o -type d \) -exec chown --no-dereference "$(id -u):$(id -g)" {} + >/dev/null
 }
