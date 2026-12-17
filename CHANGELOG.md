@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (fork `mbicz/glp-1214`)
+
+- Rebased onto Mia's v1.4.6 (`fc5cc7f`). `zig/patches-upstream/0206` GLP project mode (`--glp`, `--glp-alpha`;
+  `GLP_VECTOR` / `GLP_SHA256` / `GLP_ALPHA` in `scripts/config.sh`, fail closed on the digest). Hardened vision
+  sidecar: only the repo's own `tools/vision/inference/` code is imported (the checkpoint's `inference/config.json`
+  is still read as data), `http(s)` media URLs are off unless `VISION_ALLOW_URLS=1`, `no-new-privileges`, and
+  `start.sh` fails at once when the sidecar exits. Drops the unattended `scripts/opt_loop*.sh` agent loops.
+  `--pull=never` on every `docker run`; `prepare.sh` no longer pulls the base image or rebuilds an image that is
+  present.
+
 ## 2026-12-19 (v1.4.6)
 
 - **Runtime memory guardrails (`scripts/config.sh`, `start.sh`):** Keep the existing `4.0 GiB` boot gate (`FLOOR_HARD_GIB=2.0`, `SERVE_DIP_GIB=2.0`, `POST_BOOT_GIB` unset) while raising default runtime ceilings away from `MEMGUARD_GIB=2.0`: `GRAPH_FLOOR_GIB=3.5` (derived `max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125)` instead of inheriting `2.125 GiB`), `PF_WS_FLOOR_GIB=3.0` (`max(3.0, FLOOR_HARD_GIB)`), `GRAPHS_MAX=24` (up to `48` split row graphs instead of `96`), `PROGRAMS_MAX=64` (instead of `128`), and `VISION_MALLOC_TUNING=1` by default. Exposes opt-in `DRAFT_GRAPHS_MAX` and `VISION_IDLE_UNLOAD_S` (PR [#254](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/254)), preserves raw `TF_DSV41_*` override precedence, warns when `CONTEXT < 1048576` leaves `POOL_TOKENS` at its `1.5M` default, and requires **no Docker/Zig image rebuild** (`image_hash` and `prepared_state` unchanged).
