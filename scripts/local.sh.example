@@ -58,3 +58,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # GLP_VECTOR=/srv/glp/glp.dsv41-flash-1214-GLP-40-L1-39.gguf
 # GLP_SHA256=b2864d11bd33bed2eb77109e8fc3cff7c463812d772dea4f22cfbaff618b4113
 # GLP_ALPHA=1.0
+
+# Prepared layer images cache the boot (~101 GiB per rank on each Spark). PREPARED_CACHE=0 skips them: every boot
+# rebuilds the images in memory (slower), nothing is written. For a node without the disk room.
+# PREPARED_CACHE=0
