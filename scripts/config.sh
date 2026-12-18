@@ -267,6 +267,8 @@ HEAD_ENGRAM_DIR="${HEAD_ENGRAM_DIR:-$CACHE_ROOT/engram-${ENGRAM_REVISION:0:8}-r0
 WORKER_ENGRAM_DIR="${WORKER_ENGRAM_DIR:-\$HOME/.cache/dsv41-tensorfold/engram-${ENGRAM_REVISION:0:8}-r1}"
 ASSETS_DIR="${ASSETS_DIR:-$CACHE_ROOT/assets-${MODEL_NAME}-ctx${CONTEXT}}"
 WORKER_ASSETS_DIR="${WORKER_ASSETS_DIR:-\$HOME/.cache/dsv41-tensorfold/assets-${MODEL_NAME}-ctx${CONTEXT}}"
+# Prepared layer images (~101 GiB per rank) cache the boot; PREPARED_CACHE=0 skips them (slower boots, no disk).
+PREPARED_CACHE="${PREPARED_CACHE:-1}"
 PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
@@ -318,8 +320,6 @@ dsv41_engine_env() {
     "TF_COMM_BACKEND=$COMM_BACKEND"
     "TF_DSV41_ASSETS=/assets"
     "TF_DSV41_ENGRAM_DIR=/engram"
-    "TF_DSV41_PREPARED=/prepared"
-    "TF_DSV41_PREPARED_WRITE=1"
     "TF_DSV41_CONTEXT=$CONTEXT"
     "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
     "TF_DSV41_SLOTS=$PARALLEL"
@@ -405,6 +405,9 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  # PREPARED_CACHE=0: no prepared-layer folder; the engine builds the layer images in memory at each boot.
+  [[ "${PREPARED_CACHE:-1}" == 0 ]] || _out+=("TF_DSV41_PREPARED=/prepared" "TF_DSV41_PREPARED_WRITE=1")
+
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
