@@ -226,7 +226,7 @@ VISION_WARMUP="${VISION_WARMUP:-0}"
 # The sidecar fetches http(s) image/video URLs only with VISION_ALLOW_URLS=1 (default: data URLs only, like the
 # engine's own --vision-urls default; its public-address check is open to DNS rebinding).
 VISION_ALLOW_URLS="${VISION_ALLOW_URLS:-0}"
-# GLP (patch 0206): GLP_VECTOR is a spec-3 project vector (GGUF) on the head Spark, GLP_SHA256 its expected
+# GLP (patch 0210): GLP_VECTOR is a spec-3 project vector (GGUF) on the head Spark, GLP_SHA256 its expected
 # sha256 (required: start.sh refuses a vector that does not match), GLP_ALPHA the strength (> 0). Empty: unsteered.
 GLP_VECTOR="${GLP_VECTOR:-}"
 GLP_SHA256="${GLP_SHA256:-}"
