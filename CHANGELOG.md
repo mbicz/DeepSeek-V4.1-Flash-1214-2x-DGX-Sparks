@@ -2,7 +2,7 @@
 
 ## Unreleased (fork `mbicz/glp-1214`)
 
-- Rebased onto Mia's v1.4.6 (`fc5cc7f`). `zig/patches-upstream/0206` GLP project mode (`--glp`, `--glp-alpha`;
+- Rebased onto Mia's v1.4.6 (`fc5cc7f`). `zig/patches-upstream/0210` GLP project mode (`--glp`, `--glp-alpha`;
   `GLP_VECTOR` / `GLP_SHA256` / `GLP_ALPHA` in `scripts/config.sh`, fail closed on the digest). Hardened vision
   sidecar: only the repo's own `tools/vision/inference/` code is imported (the checkpoint's `inference/config.json`
   is still read as data), `http(s)` media URLs are off unless `VISION_ALLOW_URLS=1`, `no-new-privileges`, and

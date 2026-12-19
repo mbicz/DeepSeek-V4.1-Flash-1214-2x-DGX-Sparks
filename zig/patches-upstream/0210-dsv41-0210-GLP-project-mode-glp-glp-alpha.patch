@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Bicz <m@bicz.net>
 Date: Wed, 16 Dec 2026 00:00:00 -0800
-Subject: [PATCH] dsv41: 0206 GLP project mode (--glp / --glp-alpha)
+Subject: [PATCH] dsv41: 0210 GLP project mode (--glp / --glp-alpha)
 
 Weightless GLP steering for DeepSeek-V4.1 on the CUDA engine: a spec-3
 "project" control vector (one unit direction per layer, layers 1..N) is
